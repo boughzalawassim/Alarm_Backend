@@ -8,6 +8,26 @@ const MQTT_USER = process.env.MQTT_USER || 'avempace';
 const MQTT_PASSWORD = process.env.MQTT_PASSWORD || '123soleilA+';
 const TOPIC_ALARM = process.env.MQTT_TOPIC_ALARM || 'alarm_system';
 const TOPIC_CONTROL = process.env.MQTT_TOPIC_CONTROL || 'device_control';
+const TOPIC_STATUS = process.env.MQTT_TOPIC_STATUS || 'device_status';
+const DEVICE_TOPIC_PREFIX = 'avempace/devices/';
+
+function getDeviceCommandTopic(serial) {
+    return `avempace/${String(serial).trim()}`;
+}
+
+function getDeviceStatusTopic(serial) {
+    return `${DEVICE_TOPIC_PREFIX}${String(serial).trim().toUpperCase()}/status`;
+}
+
+function getDeviceAlarmTopic(serial) {
+    return `${DEVICE_TOPIC_PREFIX}${String(serial).trim().toUpperCase()}/alarm`;
+}
+
+function extractSerialFromDeviceTopic(topic) {
+    if (!topic || !topic.startsWith(DEVICE_TOPIC_PREFIX)) return null;
+    const parts = topic.substring(DEVICE_TOPIC_PREFIX.length).split('/');
+    return parts.length >= 2 && parts[0].trim() ? parts[0].trim() : null;
+}
 
 let mqttClient = null;
 
@@ -88,6 +108,9 @@ async function handleAlarmEvent(data) {
         }
 
         // 2. Insertion dans la table relationnelle "events"
+        const isAlarmCritical = cleanSeverity === 'critical' || cleanEventType.toUpperCase().includes('INTRUSION') || cleanEventType.toUpperCase().includes('ALARM');
+        const effectiveEventType = isAlarmCritical ? 'ALARM_ACTIVATED' : cleanEventType;
+        const effectiveTitle = isAlarmCritical ? 'Alarme activée' : cleanTitle;
         const insertEventQuery = `
             INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -96,8 +119,8 @@ async function handleAlarmEvent(data) {
         const insertedEvent = await client.query(insertEventQuery, [
             deviceId,
             cleanSn,
-            cleanEventType,
-            cleanTitle,
+            effectiveEventType,
+            effectiveTitle,
             cleanDesc,
             eventTimestamp,
             cleanSeverity
@@ -107,13 +130,12 @@ async function handleAlarmEvent(data) {
         // Si l'alarme est critique ou qu'une intrusion est détectée, passe le statut en "alarm_ongoing"
         // et synchronise le tableau JSONB device_events pour rétrocompatibilité
         if (deviceId) {
-            const isAlarmCritical = cleanSeverity === 'critical' || cleanEventType.toUpperCase().includes('INTRUSION');
             const newStatus = isAlarmCritical ? 'alarm_ongoing' : deviceRes.rows[0].device_status;
 
             const jsonEvent = {
                 id: `evt_mqtt_${insertedEvent.rows[0].id}`,
-                event_type: cleanEventType,
-                title: cleanTitle,
+                event_type: effectiveEventType,
+                title: effectiveTitle,
                 description: cleanDesc,
                 timestamp: eventTimestamp.toISOString(),
                 severity: cleanSeverity
@@ -128,6 +150,24 @@ async function handleAlarmEvent(data) {
             );
 
             console.log(`🚨 [MQTT ALARM] Événement ID ${insertedEvent.rows[0].id} injecté pour le dispositif ${cleanSn} (Statut: ${newStatus})`);
+
+            if (isAlarmCritical && mqttClient && mqttClient.connected) {
+                const alarmBroadcast = JSON.stringify({
+                    device_sn: cleanSn,
+                    user_id: String(deviceRes.rows[0].user_id),
+                    status: 'alarm_ongoing',
+                    action: 'alarm_ongoing',
+                    command: 'ALARM',
+                    event_type: cleanEventType,
+                    title: cleanTitle,
+                    description: cleanDesc,
+                    severity: cleanSeverity,
+                    timestamp: eventTimestamp.toISOString(),
+                    source: 'backend_server'
+                });
+                mqttClient.publish(TOPIC_STATUS, alarmBroadcast, { qos: 1 });
+                mqttClient.publish(getDeviceAlarmTopic(cleanSn), alarmBroadcast, { qos: 1 });
+            }
         } else {
             console.log(`ℹ️ [MQTT ALARM] Événement ID ${insertedEvent.rows[0].id} injecté sans lien device direct (${cleanSn})`);
         }
@@ -142,7 +182,8 @@ async function handleAlarmEvent(data) {
 }
 
 /**
- * Envoie une commande de contrôle au dispositif via le topic MQTT "device_control"
+ * Envoie une commande de contrôle vers l'alarme sur son canal dédié "avempace/<serial_Nbr>"
+ * (et diffuse l'état sur "device_control" pour la synchronisation temps réel des clients).
  * 
  * @param {string} deviceSn - Numéro de série du dispositif cible
  * @param {'ARM'|'DISARM'} command - Type de commande ('ARM' ou 'DISARM')
@@ -155,34 +196,246 @@ function sendDeviceCommand(deviceSn, command, extraData = {}) {
             return reject(new Error('Le client MQTT n\'est pas connecté au broker.'));
         }
 
+        const cleanSn = String(deviceSn || '').trim();
+        if (!cleanSn) {
+            return reject(new Error('Numéro de série du dispositif manquant.'));
+        }
+
         const normalizedCmd = String(command).trim().toUpperCase();
         if (normalizedCmd !== 'ARM' && normalizedCmd !== 'DISARM') {
             return reject(new Error('Commande invalide. Seules les commandes "ARM" et "DISARM" sont autorisées.'));
         }
 
+        const alarmTopic = getDeviceCommandTopic(cleanSn);
         const payload = {
-            device_sn: String(deviceSn).trim(),
+            device_sn: cleanSn,
             command: normalizedCmd,
             action: normalizedCmd === 'ARM' ? 'locked' : 'unlocked',
             timestamp: new Date().toISOString(),
+            source: 'backend_server',
             ...extraData
         };
 
         const messageStr = JSON.stringify(payload);
 
-        mqttClient.publish(TOPIC_CONTROL, messageStr, { qos: 1 }, (err) => {
+        mqttClient.publish(alarmTopic, messageStr, { qos: 1 }, (err) => {
             if (err) {
-                console.error(`❌ [MQTT] Erreur publication sur ${TOPIC_CONTROL} :`, err.message);
+                console.error(`❌ [MQTT] Erreur publication vers l'alarme sur ${alarmTopic} :`, err.message);
                 return reject(err);
             }
-            console.log(`📤 [MQTT CONTROL] Commande ${normalizedCmd} envoyée à ${deviceSn} sur ${TOPIC_CONTROL}`);
+            console.log(`📤 [MQTT ALARM CMD] Commande ${normalizedCmd} envoyée vers l'alarme ${cleanSn} sur ${alarmTopic}`);
+
+            // Notification parallèle sur device_control pour la synchronisation UI (ignorée par le backend via source='backend_server')
+            mqttClient.publish(TOPIC_CONTROL, messageStr, { qos: 1 });
+
             resolve({
                 success: true,
-                topic: TOPIC_CONTROL,
+                topic: alarmTopic,
                 payload
             });
         });
     });
+}
+
+/**
+ * Traite la mise à jour du statut d'un dispositif (Armé / Désarmé)
+ * Reçu depuis MQTTX, un équipement IoT ou un contrôleur.
+ *
+ * Formats de JSON supportés :
+ * 1. Commande : {"device_sn": "12546862", "command": "ARM"} ou {"command": "DISARM"}
+ * 2. Statut :   {"device_sn": "12546862", "status": "locked"} ou {"status": "unlocked"}
+ * 3. Action :   {"device_sn": "12546862", "action": "locked"} ou {"action": "unlocked"}
+ * 4. Événement : {"device_sn": "12546862", "event_type": "STATUS_LOCKED"}
+ */
+async function handleDeviceStatusChange(data, topic, packet) {
+    if (!data || typeof data !== 'object') return false;
+
+    // Ignorer les messages réémis par le serveur lui-même pour éviter toute boucle
+    if (data.source === 'backend_server') {
+        return false;
+    }
+
+    const rawSn = data.device_sn || data.device_serial_nbr || data.serial_nbr || data.serial || data.deviceId || data.device;
+    if (!rawSn) {
+        return false;
+    }
+    const cleanSn = String(rawSn).trim();
+
+    // Détection du statut cible : "locked" (Armé), "unlocked" (Désarmé) ou "alarm_ongoing"
+    let targetStatus = null;
+
+    const rawCmd = (data.command || '').toString().trim().toUpperCase();
+    const rawStatus = (data.status || '').toString().trim().toLowerCase();
+    const rawAction = (data.action || '').toString().trim().toLowerCase();
+    const rawEventType = (data.event_type || '').toString().trim().toUpperCase();
+
+    // Vérifier les indicateurs de désarmement EN PREMIER (car 'unlocked' contient 'lock')
+    if (
+        rawCmd === 'DISARM' || rawCmd === 'UNLOCK' || rawCmd === 'DESARM' ||
+        rawStatus === 'unlocked' || rawStatus === 'disarmed' || rawStatus === 'desarme' || rawStatus === 'désarmé' ||
+        rawAction === 'unlocked' || rawAction === 'unlock' || rawAction === 'disarm' ||
+        rawEventType === 'STATUS_UNLOCKED' || rawEventType === 'DISARM'
+    ) {
+        targetStatus = 'unlocked';
+    } else if (
+        rawCmd === 'ARM' || rawCmd === 'LOCK' ||
+        rawStatus === 'locked' || rawStatus === 'armed' || rawStatus === 'arme' || rawStatus === 'armé' ||
+        rawAction === 'locked' || rawAction === 'lock' || rawAction === 'arm' ||
+        rawEventType === 'STATUS_LOCKED' || rawEventType === 'ARM'
+    ) {
+        targetStatus = 'locked';
+    } else if (
+        rawCmd === 'ALARM' || rawStatus === 'alarm_ongoing' || rawEventType.includes('INTRUSION') || rawEventType.includes('ALARM')
+    ) {
+        targetStatus = 'alarm_ongoing';
+    }
+
+    if (!targetStatus) {
+        return false;
+    }
+
+    const clientMsgId = data.msg_id || data.message_id || data.client_id || (packet && packet.messageId ? `pkt_${packet.messageId}` : 'N/A');
+    const msgTimestamp = data.timestamp || new Date().toISOString();
+    const logNow = new Date().toISOString();
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // Récupération du dispositif
+        const devRes = await client.query(
+            `SELECT id, user_id, device_name, device_status FROM devices WHERE UPPER(device_serial_nbr) = UPPER($1)`,
+            [cleanSn]
+        );
+
+        if (devRes.rows.length === 0) {
+            console.warn(`[${logNow}] ⚠️ [MQTT] Dispositif introuvable avec le serial_nbr "${cleanSn}".`);
+            await client.query('ROLLBACK');
+            return false;
+        }
+
+        const device = devRes.rows[0];
+
+        // Éviter le retraitement si le dispositif est déjà dans le statut demandé (évite les doublons)
+        if (device.device_status === targetStatus) {
+            console.log(`[${logNow}] ℹ️ [MQTT] Doublon ignoré : "${cleanSn}" est déjà à l'état "${targetStatus}" (MsgID: ${clientMsgId}, topic: "${topic}")`);
+            await client.query('ROLLBACK');
+            return true;
+        }
+
+        const isArm = targetStatus === 'locked';
+        const isDisarm = targetStatus === 'unlocked';
+        const wasAlarmOngoing = device.device_status === 'alarm_ongoing';
+
+        // Détection du mode d'activation / désactivation (par keypad / par mobile [GSM/SMS/téléphone] / par application)
+        const rawModeStr = [
+            data.disarm_mode, data.arm_mode, data.mode, data.source_mode,
+            data.origin, data.method, data.source, data.channel,
+            data.command, data.action, data.status, data.event_type, data.description
+        ].filter(Boolean).join(' ').trim().toLowerCase();
+
+        let modeLabel = 'par application';
+        if (rawModeStr.includes('keypad') || rawModeStr.includes('clavier') || rawModeStr.includes('pin')) {
+            modeLabel = 'par keypad';
+        } else if (rawModeStr.includes('gsm') || rawModeStr.includes('sms') || rawModeStr.includes('call')
+            || rawModeStr.includes('appel') || rawModeStr.includes('sim') || rawModeStr.includes('tel')
+            || rawModeStr.includes('mobile') || rawModeStr.includes('phone')
+            || rawModeStr.includes('téléphone') || rawModeStr.includes('telephone')) {
+            modeLabel = 'par mobile';
+        } else if (rawModeStr.includes('app')) {
+            modeLabel = 'par application';
+        }
+
+        const customDesc = (typeof data.description === 'string' && data.description.trim()) ? data.description.trim() : '';
+        const appendModeIfMissing = (baseText) => {
+            if (!baseText) return '';
+            return baseText.toLowerCase().includes(modeLabel) ? baseText : `${baseText} (${modeLabel})`;
+        };
+
+        let eventType;
+        let eventTitle;
+        let eventDesc;
+        const eventSeverity = targetStatus === 'alarm_ongoing' ? 'critical' : 'info';
+
+        if (targetStatus === 'alarm_ongoing') {
+            eventType = 'ALARM_ACTIVATED';
+            eventTitle = 'Alarme activée';
+            eventDesc = customDesc || 'Alarme activée sur le dispositif';
+        } else if (isDisarm && wasAlarmOngoing) {
+            eventType = 'ALARM_DEACTIVATED';
+            eventTitle = 'Alarme désactivée';
+            eventDesc = customDesc ? appendModeIfMissing(customDesc) : `Alarme désactivée ${modeLabel}`;
+        } else if (isArm) {
+            eventType = 'STATUS_LOCKED';
+            eventTitle = 'Système armé';
+            eventDesc = customDesc ? appendModeIfMissing(customDesc) : `Système armé ${modeLabel}`;
+        } else {
+            eventType = 'STATUS_UNLOCKED';
+            eventTitle = 'Système désarmé';
+            eventDesc = customDesc ? appendModeIfMissing(customDesc) : `Système désarmé ${modeLabel}`;
+        }
+
+        const nowIso = new Date().toISOString();
+
+        const jsonEvent = {
+            id: `evt_mqtt_${Date.now()}`,
+            event_type: eventType,
+            title: eventTitle,
+            description: eventDesc,
+            timestamp: nowIso,
+            severity: eventSeverity
+        };
+
+        // Mise à jour de la table devices
+        await client.query(
+            `UPDATE devices
+             SET device_status = $1,
+                 device_events = COALESCE(device_events, '[]'::jsonb) || $2::jsonb
+             WHERE id = $3`,
+            [targetStatus, JSON.stringify([jsonEvent]), device.id]
+        );
+
+        // Insertion dans la table events
+        await client.query(
+            `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [device.id, cleanSn, eventType, eventTitle, eventDesc, nowIso, eventSeverity]
+        );
+
+        await client.query('COMMIT');
+        console.log(`[${nowIso}] ✅ [MQTT UPDATE] Dispositif "${cleanSn}" mis à jour : "${targetStatus}" | MsgID: "${clientMsgId}" | MsgTimestamp: "${msgTimestamp}" | Canal: "${topic}"`);
+
+        // Diffusion immédiate vers l'application mobile Android (canal dédié dispositif et device_status)
+        const broadcastPayload = JSON.stringify({
+            device_sn: cleanSn,
+            user_id: String(device.user_id),
+            status: targetStatus,
+            action: targetStatus,
+            command: isArm ? 'ARM' : (isDisarm ? 'DISARM' : 'ALARM'),
+            timestamp: nowIso,
+            source: 'backend_server',
+            server_broadcast_id: `srv_${Date.now()}`
+        });
+
+        if (mqttClient && mqttClient.connected) {
+            // Diffusion ciblée sur le topic dédié au numéro de série du dispositif + device_status (avec device_sn explicite)
+            const deviceStatusTopic = getDeviceStatusTopic(cleanSn);
+            if (topic !== deviceStatusTopic) {
+                mqttClient.publish(deviceStatusTopic, broadcastPayload, { qos: 1 });
+            }
+            if (topic !== TOPIC_STATUS) {
+                mqttClient.publish(TOPIC_STATUS, broadcastPayload, { qos: 1 });
+            }
+        }
+
+        return true;
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error(`[${new Date().toISOString()}] ❌ [MQTT DB Error] Erreur mise à jour statut via MQTT :`, err.message);
+        return false;
+    } finally {
+        client.release();
+    }
 }
 
 /**
@@ -206,25 +459,79 @@ function initMqtt() {
     mqttClient.on('connect', () => {
         console.log(`✅ [MQTT] Connecté avec succès au broker ${BROKER_URL}`);
 
-        // Souscription au canal des événements d'alarmes
-        mqttClient.subscribe(TOPIC_ALARM, { qos: 1 }, (err) => {
-            if (err) {
-                console.error(`❌ [MQTT] Erreur souscription au topic "${TOPIC_ALARM}" :`, err.message);
-            } else {
-                console.log(`📡 [MQTT] Abonné avec succès au topic : "${TOPIC_ALARM}"`);
-            }
+        // Souscription STRICTE aux canaux d'entrée (commandes, alarmes et retours dédiés par numéro de série)
+        const inputTopics = [
+            TOPIC_CONTROL,
+            TOPIC_ALARM,
+            `${DEVICE_TOPIC_PREFIX}+/status`,
+            `${DEVICE_TOPIC_PREFIX}+/alarm`
+        ];
+        inputTopics.forEach(topicName => {
+            mqttClient.subscribe(topicName, { qos: 1 }, (err) => {
+                if (err) {
+                    console.error(`❌ [MQTT] Erreur souscription au topic "${topicName}" :`, err.message);
+                } else {
+                    console.log(`📡 [MQTT] Abonné avec succès au canal d'entrée : "${topicName}"`);
+                }
+            });
         });
     });
 
-    mqttClient.on('message', async (topic, message) => {
-        if (topic === TOPIC_ALARM) {
-            try {
-                const messageString = message.toString();
-                const data = JSON.parse(messageString);
-                await handleAlarmEvent(data);
-            } catch (err) {
-                console.error(`❌ [MQTT] Payload invalide reçu sur "${topic}" :`, err.message);
+    mqttClient.on('message', async (topic, message, packet) => {
+        const logTimestamp = new Date().toISOString();
+        const messageString = message.toString().trim();
+        const pktId = (packet && packet.messageId) ? packet.messageId : 'none';
+        const qos = packet ? packet.qos : '?';
+        const dup = packet ? packet.dup : false;
+        const topicSerial = extractSerialFromDeviceTopic(topic);
+
+        try {
+            let data;
+            if (messageString.startsWith('{') && messageString.endsWith('}')) {
+                data = JSON.parse(messageString);
+                if (topicSerial && !data.device_sn && !data.device_serial_nbr && !data.serial_nbr) {
+                    data.device_sn = topicSerial;
+                }
+            } else if (topicSerial) {
+                // Support des payloads texte bruts STM32 sur "avempace/devices/<SERIAL>/status" ou "/alarm"
+                const lower = messageString.toLowerCase();
+                const isAlarmTopic = topic.endsWith('/alarm');
+                if (lower.includes('disarm') || lower.includes('desarm') || lower.includes('unlock')) {
+                    data = { device_sn: topicSerial, status: 'unlocked', source: 'stm32_device' };
+                } else if (lower === 'arm' || lower === 'armed' || lower === 'lock' || lower === 'locked') {
+                    data = { device_sn: topicSerial, status: 'locked', source: 'stm32_device' };
+                } else if (isAlarmTopic || lower.includes('alarm') || lower.includes('intrusion') || lower.includes('alerte')) {
+                    data = {
+                        device_sn: topicSerial,
+                        event_type: 'INTRUSION_DETECTED',
+                        title: 'Alarme activée',
+                        description: `Alerte reçue : ${messageString}`,
+                        severity: 'critical',
+                        source: 'stm32_device'
+                    };
+                } else {
+                    return;
+                }
+            } else {
+                throw new Error('Payload non-JSON sur topic partagé');
             }
+
+            // Ignorer silencieusement l'écho des messages publiés par le serveur Node lui-même
+            if (data && data.source === 'backend_server') {
+                return;
+            }
+
+            console.log(`[${logTimestamp}] 📥 [MQTT IN] Topic: "${topic}" | QoS: ${qos} | Dup: ${dup} | PktID: ${pktId} | Raw: ${messageString}`);
+
+            // 1. Tenter d'abord de traiter le message comme un changement de statut (ARM / DISARM)
+            const handled = await handleDeviceStatusChange(data, topic, packet);
+
+            // 2. Si non traité comme statut et qu'il s'agit d'un canal d'alarme, traiter comme événement d'alarme
+            if (!handled && (topic === TOPIC_ALARM || (topicSerial && topic.endsWith('/alarm')))) {
+                await handleAlarmEvent(data);
+            }
+        } catch (err) {
+            console.error(`[${logTimestamp}] ❌ [MQTT] Payload non-JSON ou invalide reçu sur "${topic}" :`, err.message);
         }
     });
 
@@ -246,7 +553,12 @@ function initMqtt() {
 module.exports = {
     initMqtt,
     sendDeviceCommand,
+    handleDeviceStatusChange,
+    getDeviceCommandTopic,
+    getDeviceStatusTopic,
+    getDeviceAlarmTopic,
     TOPIC_ALARM,
-    TOPIC_CONTROL
+    TOPIC_CONTROL,
+    TOPIC_STATUS
 };
 
