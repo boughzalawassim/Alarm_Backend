@@ -634,9 +634,40 @@ app.post('/api/change-password', authMiddleware, async (req, res) => {
 app.post('/api/delete-account', authMiddleware, async (req, res) => {
     try {
         const userId = req.user.userId;
+        const userRes = await pool.query(
+            'SELECT id, email, firebase_uid FROM users WHERE id = $1',
+            [userId]
+        );
+        if (userRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Compte introuvable (ce token correspond à un compte déjà supprimé)'
+            });
+        }
+
+        const user = userRes.rows[0];
         await pool.query('DELETE FROM devices WHERE user_id = $1', [userId]);
         await pool.query('DELETE FROM locations WHERE user_id = $1', [userId]);
         await pool.query('DELETE FROM users WHERE id = $1', [userId]);
+
+        // Supprimer également le compte côté Firebase Authentication
+        if (firebaseAdminReady && firebaseAuth) {
+            try {
+                let fbUid = user.firebase_uid;
+                if (!fbUid && user.email) {
+                    const fbUser = await firebaseAuth.getUserByEmail(user.email);
+                    fbUid = fbUser.uid;
+                }
+                if (fbUid) {
+                    await firebaseAuth.deleteUser(fbUid);
+                    console.log(`✓ [DELETE] Compte Firebase supprimé pour ${user.email} (uid=${fbUid})`);
+                }
+            } catch (fbErr) {
+                if (fbErr?.code !== 'auth/user-not-found') {
+                    console.warn('⚠️ [DELETE] Échec suppression Firebase :', fbErr.message);
+                }
+            }
+        }
 
         return res.json({ success: true, message: 'Compte supprimé avec succès' });
     } catch (error) {
