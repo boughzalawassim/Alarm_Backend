@@ -5,6 +5,13 @@ const cors = require('cors');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+const multer = require('multer');
+const nodemailer = require('nodemailer');
+const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
 
 const pool = require('./db');
 const authMiddleware = require('./authMiddleware');
@@ -12,12 +19,6 @@ const { initMqtt, sendDeviceCommand } = require('./mqttService');
 
 const app = express();
 const PORT = process.env.PORT || 8000;
-
-const path = require('path');
-const fs = require('fs');
-const multer = require('multer');
-const nodemailer = require('nodemailer');
-const admin = require('firebase-admin');
 
 // =====================================================
 // CONFIGURATION TRANSPORTEUR E-MAIL (SMTP - Mot de passe oublié)
@@ -34,19 +35,25 @@ const mailTransporter = nodemailer.createTransport({
 
 // Initialisation sécurisée de Firebase Admin (si serviceAccountKey.json ou GOOGLE_APPLICATION_CREDENTIALS présent)
 let firebaseAdminReady = false;
+let firebaseAuth = null;
+
 try {
     const serviceAccountPath = path.join(__dirname, 'serviceAccountKey.json');
+    let appInstance = getApps()[0] || null;
+
     if (fs.existsSync(serviceAccountPath)) {
-        const serviceAccount = require(serviceAccountPath);
-        if (!admin.apps.length) {
-            admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+        const serviceAccount = JSON.parse(fs.readFileSync(serviceAccountPath, 'utf8'));
+        if (!appInstance) {
+            appInstance = initializeApp({ credential: cert(serviceAccount) });
         }
+        firebaseAuth = getAuth(appInstance);
         firebaseAdminReady = true;
         console.log('✓ [Firebase Admin] Initialisé avec serviceAccountKey.json (vérification serveur active)');
     } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-        if (!admin.apps.length) {
-            admin.initializeApp({ credential: admin.credential.applicationDefault() });
+        if (!appInstance) {
+            appInstance = initializeApp({ credential: applicationDefault() });
         }
+        firebaseAuth = getAuth(appInstance);
         firebaseAdminReady = true;
         console.log('✓ [Firebase Admin] Initialisé avec GOOGLE_APPLICATION_CREDENTIALS');
     } else {
@@ -84,38 +91,33 @@ const uploadAvatarMiddleware = multer({ storage: avatarStorage, limits: { fileSi
 const VALID_DEVICE_STATUSES = ['locked', 'unlocked', 'alarm_ongoing'];
 const VALID_SEVERITIES = ['info', 'warning', 'critical'];
 
-// Migration automatique : s'assurer que les colonnes fcm_token et phone existent dans users
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT;')
-    .then(() => console.log('✓ [DB] Colonne fcm_token prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification fcm_token :', err.message));
+// Migration automatique des colonnes de la table users
+const USER_COLUMNS = [
+    { name: 'fcm_token', definition: 'TEXT' },
+    { name: 'phone', definition: 'VARCHAR(50)' },
+    { name: 'avatar_image_id', definition: 'TEXT' },
+    { name: 'avatar_url', definition: 'TEXT' },
+    { name: 'firebase_uid', definition: 'TEXT' },
+    { name: 'email_verified', definition: 'BOOLEAN DEFAULT TRUE' },
+    { name: 'verification_token_hash', definition: 'TEXT' },
+    { name: 'verification_token_expires', definition: 'TIMESTAMP' },
+    { name: 'reset_token_hash', definition: 'TEXT' },
+    { name: 'reset_token_expires', definition: 'TIMESTAMP' },
+    { name: 'password_synced_at', definition: 'TIMESTAMP DEFAULT NOW()' }
+];
 
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(50);')
-    .then(() => console.log('✓ [DB] Colonne phone prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification phone :', err.message));
+async function ensureUserColumns() {
+    for (const col of USER_COLUMNS) {
+        try {
+            await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS ${col.name} ${col.definition};`);
+            console.log(`✓ [DB] Colonne ${col.name} prête dans la table users`);
+        } catch (err) {
+            console.warn(`⚠️ [DB] Vérification ${col.name} :`, err.message);
+        }
+    }
+}
 
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_image_id TEXT;')
-    .then(() => console.log('✓ [DB] Colonne avatar_image_id prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification avatar_image_id :', err.message));
-
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;')
-    .then(() => console.log('✓ [DB] Colonne avatar_url prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification avatar_url :', err.message));
-
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid TEXT;')
-    .then(() => console.log('✓ [DB] Colonne firebase_uid prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification firebase_uid :', err.message));
-
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT TRUE;')
-    .then(() => console.log('✓ [DB] Colonne email_verified prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification email_verified :', err.message));
-
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_token_hash TEXT;')
-    .then(() => console.log('✓ [DB] Colonne verification_token_hash prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification verification_token_hash :', err.message));
-
-pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_token_expires TIMESTAMP;')
-    .then(() => console.log('✓ [DB] Colonne verification_token_expires prête dans la table users'))
-    .catch(err => console.warn('⚠️ [DB] Vérification verification_token_expires :', err.message));
+ensureUserColumns();
 
 // =====================================================
 // ROUTES DE BASE & TEST
@@ -199,9 +201,9 @@ app.post('/api/register', async (req, res) => {
         let verifiedFirebaseUid = (typeof firebase_uid === 'string' && firebase_uid.trim()) ? firebase_uid.trim() : null;
         let isEmailVerified = Boolean(email_verified);
 
-        if (firebaseAdminReady && firebase_id_token && typeof firebase_id_token === 'string' && firebase_id_token.trim()) {
+        if (firebaseAdminReady && firebaseAuth && firebase_id_token && typeof firebase_id_token === 'string' && firebase_id_token.trim()) {
             try {
-                const decodedToken = await admin.auth().verifyIdToken(firebase_id_token.trim());
+                const decodedToken = await firebaseAuth.verifyIdToken(firebase_id_token.trim());
                 if (!decodedToken.email_verified) {
                     return res.status(403).json({
                         success: false,
@@ -308,14 +310,15 @@ app.post('/api/sync-firebase-password', async (req, res) => {
         const cleanEmail = email.trim().toLowerCase();
         let verifiedUid = (typeof firebase_uid === 'string' && firebase_uid.trim()) ? firebase_uid.trim() : null;
 
-        if (firebaseAdminReady && firebase_id_token && typeof firebase_id_token === 'string' && firebase_id_token.trim()) {
+        if (firebaseAdminReady && firebaseAuth && firebase_id_token && typeof firebase_id_token === 'string' && firebase_id_token.trim()) {
             try {
-                const decoded = await admin.auth().verifyIdToken(firebase_id_token.trim());
+                const decoded = await firebaseAuth.verifyIdToken(firebase_id_token.trim());
                 if (decoded.email && decoded.email.toLowerCase() !== cleanEmail) {
                     return res.status(403).json({ success: false, message: 'Email non conforme au jeton Firebase' });
                 }
                 verifiedUid = decoded.uid;
             } catch (fbErr) {
+                console.error('Erreur vérification Firebase ID Token (/api/sync-firebase-password) :', fbErr.message);
                 return res.status(401).json({ success: false, message: 'Jeton Firebase invalide' });
             }
         }
@@ -328,7 +331,8 @@ app.post('/api/sync-firebase-password', async (req, res) => {
                 `UPDATE users
                  SET password_hash = $1,
                      firebase_uid = COALESCE($2, firebase_uid),
-                     email_verified = TRUE
+                     email_verified = TRUE,
+                     password_synced_at = NOW()
                  WHERE id = $3`,
                 [passwordHash, verifiedUid, existing.rows[0].id]
             );
@@ -376,7 +380,7 @@ app.post('/api/login', async (req, res) => {
         }
 
         const result = await pool.query(
-            `SELECT id, name, email, phone, avatar_url, avatar_image_id, password_hash, firebase_uid, email_verified
+            `SELECT id, name, email, phone, avatar_url, avatar_image_id, password_hash, firebase_uid, email_verified, password_synced_at
              FROM users
              WHERE email = $1`,
             [email.trim().toLowerCase()]
@@ -397,6 +401,27 @@ app.post('/api/login', async (req, res) => {
                 success: false,
                 message: 'Email ou mot de passe incorrect'
             });
+        }
+
+        // Vérifier que le mot de passe n'a pas été réinitialisé sur Firebase après la dernière synchro PostgreSQL
+        if (firebaseAdminReady && firebaseAuth && user.password_synced_at) {
+            try {
+                const fbUserRecord = await firebaseAuth.getUserByEmail(user.email);
+                if (fbUserRecord && fbUserRecord.tokensValidAfterTime) {
+                    const fbValidAfterMs = new Date(fbUserRecord.tokensValidAfterTime).getTime();
+                    const pgSyncedAtMs = new Date(user.password_synced_at).getTime();
+                    if (!Number.isNaN(fbValidAfterMs) && !Number.isNaN(pgSyncedAtMs) && fbValidAfterMs > pgSyncedAtMs + 5000) {
+                        return res.status(401).json({
+                            success: false,
+                            message: 'Email ou mot de passe incorrect'
+                        });
+                    }
+                }
+            } catch (fbCheckErr) {
+                if (fbCheckErr?.code !== 'auth/user-not-found') {
+                    console.warn('⚠️ [LOGIN] Vérification tokensValidAfterTime ignorée :', fbCheckErr.message);
+                }
+            }
         }
 
         // Si l'e-mail n'était pas encore marqué vérifié en base, mais que Firebase vient de confirmer la vérification
@@ -556,7 +581,7 @@ app.post('/api/change-password', authMiddleware, async (req, res) => {
         }
 
         const newHash = await bcrypt.hash(newPassword, 12);
-        await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [newHash, userId]);
+        await pool.query('UPDATE users SET password_hash = $1, password_synced_at = NOW() WHERE id = $2', [newHash, userId]);
 
         return res.json({ success: true, message: 'Mot de passe modifié avec succès' });
     } catch (error) {
@@ -1459,196 +1484,397 @@ app.post('/delete_device', authMiddleware, async (req, res) => {
     }
 });
 
+// Note : utilise `mailTransporter` déjà configuré en haut de index.js.
+// Si tu n'as pas encore défini mailTransporter, décommente le bloc ci-dessous :
+/*
+const nodemailer = require('nodemailer');
+const mailTransporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: process.env.SMTP_SECURE === 'true',
+    auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+    },
+});
+*/
+
 // Route de test JSON
 app.post('/test_json', (req, res) => {
     return res.json({
         status: 'success',
-        body_received: req.body
+        body_received: req.body,
     });
 });
 
-// Démarrage serveur
+function getPublicBaseUrl(req) {
+    if (process.env.PUBLIC_BASE_URL && process.env.PUBLIC_BASE_URL.trim()) {
+        return process.env.PUBLIC_BASE_URL.trim().replace(/\/+$/, '');
+    }
+    const hostHeader = req.get('host') || `localhost:${PORT}`;
+    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(hostHeader);
+    if (isLocalHost) {
+        const nets = os.networkInterfaces();
+        for (const name of Object.keys(nets)) {
+            for (const net of nets[name] || []) {
+                if (net.family === 'IPv4' && !net.internal) {
+                    return `${req.protocol}://${net.address}:${PORT}`;
+                }
+            }
+        }
+    }
+    return `${req.protocol}://${hostHeader}`;
+}
+
+const usedAutoLoginJtis = new Set();
+
+// Route unique remplaçant /api/forgot-password et /api/reset-password
+app.post('/api/request-password-reset', async (req, res) => {
+    const { email } = req.body || {};
+
+    if (!email || typeof email !== 'string') {
+        return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+
+    try {
+        const userRes = await pool.query(
+            'SELECT id, email, name FROM users WHERE email = $1',
+            [normalizedEmail]
+        );
+
+        // Évite de révéler si l'utilisateur existe ou non
+        if (userRes.rows.length === 0) {
+            return res.status(200).json({
+                message: 'Si un compte existe avec cet e-mail, un lien de réinitialisation a été envoyé.',
+            });
+        }
+
+        const rawToken = crypto.randomBytes(32).toString('hex');
+        const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+        const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 heure
+
+        await pool.query(
+            `UPDATE users
+             SET reset_token_hash = $1,
+                 reset_token_expires = $2
+             WHERE id = $3`,
+            [tokenHash, expiresAt, userRes.rows[0].id]
+        );
+
+        const publicBaseUrl = getPublicBaseUrl(req);
+        const resetLink = `${publicBaseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+        await mailTransporter.sendMail({
+            from: process.env.MAIL_FROM || process.env.EMAIL_FROM || '"DariSecure" <noreply@darisecure.app>',
+            replyTo: process.env.MAIL_REPLY_TO || 'noreply@darisecure.app',
+            to: normalizedEmail,
+            subject: 'Réinitialisation de votre mot de passe',
+            text: [
+                'Bonjour,',
+                '',
+                'Utilisez le lien suivant pour réinitialiser votre mot de passe :',
+                resetLink,
+                '',
+                'Ce lien est valable pendant 1 heure.',
+                "Si vous n'êtes pas à l'origine de cette demande, ignorez ce message.",
+            ].join('\n'),
+            html: `
+                <p>Bonjour,</p>
+                <p>Cliquez sur le lien ci-dessous pour réinitialiser votre mot de passe :</p>
+                <p><a href="${resetLink}">Réinitialiser mon mot de passe</a></p>
+                <p>Ce lien est valable pendant 1 heure.</p>
+                <p>Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</p>
+            `,
+        });
+
+        return res.status(200).json({
+            message: 'Si un compte existe avec cet e-mail, un lien de réinitialisation a été envoyé.',
+        });
+    } catch (err) {
+        console.error('Erreur envoi lien réinitialisation :', err);
+        return res.status(500).json({
+            error: "Impossible d'envoyer le lien de réinitialisation pour le moment.",
+            ...(process.env.NODE_ENV !== 'production' && { detail: `${err?.code || ''} ${err?.message || ''}`.trim() }),
+        });
+    }
+});
+
+// Page web de réinitialisation du mot de passe (redirige automatiquement vers l'app Android après ENREGISTRER)
+app.get('/reset-password', async (req, res) => {
+    const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!rawToken) {
+        return res.status(400).send('<h2>Lien de réinitialisation invalide.</h2>');
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    try {
+        const userRes = await pool.query(
+            `SELECT email FROM users
+             WHERE reset_token_hash = $1
+               AND reset_token_expires > NOW()`,
+            [tokenHash]
+        );
+
+        if (userRes.rows.length === 0) {
+            return res.status(400).send(`<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lien expiré</title>
+<style>body{font-family:sans-serif;background:#f5f5f7;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px}
+.card{background:#fff;padding:28px;border-radius:14px;max-width:420px;width:100%;box-shadow:0 4px 20px rgba(0,0,0,.08);text-align:center}</style>
+</head><body><div class="card"><h2>Lien invalide ou expiré</h2><p>Veuillez demander un nouveau lien de réinitialisation depuis l'application DariSecure.</p></div></body></html>`);
+        }
+
+        const safeEmail = String(userRes.rows[0].email).replace(/[<>&"']/g, '');
+        const safeToken = rawToken.replace(/[^a-f0-9]/gi, '');
+
+        return res.status(200).send(`<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Réinitialiser votre mot de passe</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#f5f5f7; display:flex; justify-content:center; align-items:center; min-height:100vh; margin:0; padding:16px; }
+  .card { background:#fff; padding:28px; border-radius:14px; max-width:420px; width:100%; box-shadow:0 4px 20px rgba(0,0,0,.08); }
+  h2 { margin:0 0 8px; font-size:20px; color:#111; }
+  p.sub { margin:0 0 20px; font-size:14px; color:#555; }
+  label { display:block; font-size:13px; color:#333; margin-bottom:6px; font-weight:600; }
+  input { width:100%; box-sizing:border-box; padding:12px; border:1px solid #ccc; border-radius:8px; font-size:15px; margin-bottom:14px; }
+  button { width:100%; padding:13px; background:#000; color:#fff; border:none; border-radius:10px; font-size:15px; font-weight:700; cursor:pointer; }
+  button:disabled { background:#999; }
+  .err { color:#c62828; font-size:13px; margin-bottom:12px; display:none; }
+  .ok { color:#2e7d32; font-size:14px; margin-top:12px; display:none; text-align:center; }
+  .open-btn { display:none; margin-top:14px; text-align:center; text-decoration:none; background:#000; color:#fff; padding:13px; border-radius:10px; font-weight:700; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Réinitialiser votre mot de passe</h2>
+    <p class="sub">Compte : <strong>${safeEmail}</strong></p>
+    <div id="err" class="err"></div>
+    <form id="resetForm">
+      <label for="pw1">Nouveau mot de passe (min. 8 caractères)</label>
+      <input id="pw1" type="password" minlength="8" required autocomplete="new-password" />
+      <label for="pw2">Confirmer le nouveau mot de passe</label>
+      <input id="pw2" type="password" minlength="8" required autocomplete="new-password" />
+      <button id="submitBtn" type="submit">ENREGISTRER</button>
+    </form>
+    <div id="ok" class="ok">Mot de passe mis à jour ! Redirection vers l'application DariSecure...</div>
+    <a id="openAppBtn" class="open-btn" href="#">Ouvrir l'application DariSecure</a>
+  </div>
+  <script>
+    const form = document.getElementById('resetForm');
+    const errEl = document.getElementById('err');
+    const okEl = document.getElementById('ok');
+    const openBtn = document.getElementById('openAppBtn');
+    const btn = document.getElementById('submitBtn');
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errEl.style.display = 'none';
+      const p1 = document.getElementById('pw1').value.trim();
+      const p2 = document.getElementById('pw2').value.trim();
+      if (p1.length < 8) {
+        errEl.textContent = 'Le mot de passe doit contenir au moins 8 caractères.';
+        errEl.style.display = 'block';
+        return;
+      }
+      if (p1 !== p2) {
+        errEl.textContent = 'Les mots de passe ne correspondent pas.';
+        errEl.style.display = 'block';
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'ENREGISTREMENT...';
+      try {
+        const resp = await fetch('/api/complete-password-reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: '${safeToken}', newPassword: p1 })
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.success) {
+          throw new Error(data.error || data.message || 'Erreur lors de la réinitialisation.');
+        }
+        form.style.display = 'none';
+        okEl.style.display = 'block';
+        if (data.appRedirectUrl) {
+          openBtn.href = data.appRedirectUrl;
+          openBtn.style.display = 'block';
+          window.location.href = data.appRedirectUrl;
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.style.display = 'block';
+        btn.disabled = false;
+        btn.textContent = 'ENREGISTRER';
+      }
+    });
+  </script>
+</body>
+</html>`);
+    } catch (error) {
+        console.error('Erreur GET /reset-password :', error);
+        return res.status(500).send('<h2>Erreur serveur.</h2>');
+    }
+});
+
+// Validation finale du nouveau mot de passe : met à jour PostgreSQL + Firebase et génère un code de connexion auto
+app.post('/api/complete-password-reset', async (req, res) => {
+    try {
+        const { token, newPassword } = req.body || {};
+        if (!token || typeof token !== 'string' || !newPassword || typeof newPassword !== 'string') {
+            return res.status(400).json({ success: false, error: 'Paramètres manquants.' });
+        }
+        if (newPassword.trim().length < 8) {
+            return res.status(400).json({ success: false, error: 'Le mot de passe doit contenir au moins 8 caractères.' });
+        }
+        if (!process.env.JWT_SECRET) {
+            return res.status(500).json({ success: false, error: 'Configuration serveur incomplète.' });
+        }
+
+        const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
+        const userRes = await pool.query(
+            `SELECT id, email, firebase_uid
+             FROM users
+             WHERE reset_token_hash = $1
+               AND reset_token_expires > NOW()`,
+            [tokenHash]
+        );
+
+        if (userRes.rows.length === 0) {
+            return res.status(400).json({ success: false, error: 'Lien de réinitialisation invalide ou expiré.' });
+        }
+
+        const user = userRes.rows[0];
+        const cleanNewPassword = newPassword.trim();
+        const newHash = await bcrypt.hash(cleanNewPassword, 12);
+
+        // 1. Mettre à jour PostgreSQL immédiatement (invalide l'ancien mot de passe sur-le-champ)
+        await pool.query(
+            `UPDATE users
+             SET password_hash = $1,
+                 password_synced_at = NOW(),
+                 reset_token_hash = NULL,
+                 reset_token_expires = NULL
+             WHERE id = $2`,
+            [newHash, user.id]
+        );
+
+        // 2. Mettre à jour Firebase Auth pour rester 100% synchronisé
+        if (firebaseAdminReady && firebaseAuth) {
+            try {
+                let fbUid = user.firebase_uid;
+                if (!fbUid) {
+                    const fbUser = await firebaseAuth.getUserByEmail(user.email);
+                    fbUid = fbUser.uid;
+                }
+                await firebaseAuth.updateUser(fbUid, { password: cleanNewPassword });
+                await pool.query('UPDATE users SET password_synced_at = NOW() WHERE id = $1', [user.id]);
+            } catch (fbErr) {
+                console.warn('⚠️ [RESET] Synchro mot de passe Firebase :', fbErr.message);
+            }
+        }
+
+        // 3. Générer un code jetable (2 min) pour la connexion automatique dans l'application Android
+        const jti = crypto.randomBytes(16).toString('hex');
+        const autoLoginCode = jwt.sign(
+            { userId: user.id, email: user.email, purpose: 'auto_login', jti },
+            process.env.JWT_SECRET,
+            { expiresIn: '2m', issuer: 'avempace-auth' }
+        );
+
+        const appRedirectUrl = `darisecure://auto-login?code=${encodeURIComponent(autoLoginCode)}`;
+        console.log(`✅ [RESET] Mot de passe réinitialisé pour ${user.email}, redirection auto prête`);
+
+        return res.status(200).json({
+            success: true,
+            message: 'Mot de passe réinitialisé avec succès.',
+            appRedirectUrl
+        });
+    } catch (error) {
+        console.error('Erreur POST /api/complete-password-reset :', error);
+        return res.status(500).json({ success: false, error: 'Erreur interne lors de la réinitialisation.' });
+    }
+});
+
+// Échange du code jetable darisecure://auto-login?code=... contre une session JWT normale
+app.post('/api/exchange-auto-login', async (req, res) => {
+    try {
+        const { code, fcm_token } = req.body || {};
+        if (!code || typeof code !== 'string') {
+            return res.status(400).json({ success: false, message: 'Code manquant' });
+        }
+        if (!process.env.JWT_SECRET) {
+            return res.status(500).json({ success: false, message: 'Configuration serveur incomplète' });
+        }
+
+        let payload;
+        try {
+            payload = jwt.verify(code.trim(), process.env.JWT_SECRET, { issuer: 'avempace-auth' });
+        } catch (jwtErr) {
+            return res.status(401).json({ success: false, message: 'Lien de connexion expiré ou invalide' });
+        }
+
+        if (payload.purpose !== 'auto_login' || !payload.jti || usedAutoLoginJtis.has(payload.jti)) {
+            return res.status(401).json({ success: false, message: 'Code déjà utilisé ou invalide' });
+        }
+        usedAutoLoginJtis.add(payload.jti);
+        setTimeout(() => usedAutoLoginJtis.delete(payload.jti), 3 * 60 * 1000);
+
+        const result = await pool.query(
+            `SELECT id, name, email, phone, avatar_url, avatar_image_id
+             FROM users
+             WHERE id = $1`,
+            [payload.userId]
+        );
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Utilisateur introuvable' });
+        }
+
+        const user = result.rows[0];
+
+        if (fcm_token && typeof fcm_token === 'string' && fcm_token.trim()) {
+            try {
+                await pool.query('UPDATE users SET fcm_token = $1 WHERE id = $2', [fcm_token.trim(), user.id]);
+            } catch (fcmErr) {
+                console.warn('⚠️ [FCM] Erreur mise à jour token FCM (auto-login) :', fcmErr.message);
+            }
+        }
+
+        const sessionToken = jwt.sign(
+            { userId: user.id, email: user.email },
+            process.env.JWT_SECRET,
+            { expiresIn: '24h', issuer: 'avempace-auth' }
+        );
+
+        return res.json({
+            success: true,
+            message: 'Connexion réussie',
+            token: sessionToken,
+            user: {
+                id: user.id,
+                name: user.name,
+                email: user.email,
+                phone: user.phone || '',
+                avatar_url: user.avatar_url || '',
+                avatar_image_id: user.avatar_image_id || ''
+            }
+        });
+    } catch (error) {
+        console.error('Erreur POST /api/exchange-auto-login :', error);
+        return res.status(500).json({ success: false, message: 'Erreur interne lors de la connexion automatique' });
+    }
+});
+
+// Démarrage serveur (toujours placé APRÈS la déclaration de toutes les routes)
 app.listen(PORT, () => {
     console.log(`Serveur démarré sur http://localhost:${PORT}`);
     // Initialisation du client MQTT (connexion, écoute alarm_system, tables)
     initMqtt();
 });
-
-
-// (mailTransporter est configuré en haut du fichier index.js)
-
-// =====================================================
-// 1. ROUTE : DEMANDE DE RÉINITIALISATION (FORGOT PASSWORD)
-// =====================================================
-app.post('/api/forgot-password', async (req, res) => {
-    try {
-        const { email } = req.body;
-
-        // Validation de base de l'email
-        if (!email || typeof email !== 'string' || !email.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: 'Une adresse e-mail valide est obligatoire'
-            });
-        }
-
-        const cleanEmail = email.trim().toLowerCase();
-
-        // 1. Vérifier si l'utilisateur existe dans la table users
-        const userResult = await pool.query(
-            'SELECT id, name FROM users WHERE email = $1',
-            [cleanEmail]
-        );
-
-        // RÈGLE ANTI-ÉNUMÉRATION CRITIQUE :
-        // Si l'utilisateur n'existe pas, on renvoie QUAND MÊME un statut 200 avec le même message.
-        // Cela empêche les pirates de tester quels e-mails sont inscrits dans l'application.
-        if (userResult.rows.length === 0) {
-            console.log(`[FORGOT_PASSWORD] Tentative pour e-mail inconnu : ${cleanEmail}`);
-            return res.status(200).json({
-                success: true,
-                message: 'Si cette adresse existe, un e-mail a été envoyé.'
-            });
-        }
-
-        const userName = userResult.rows[0].name || 'Utilisateur';
-
-        // 2. Générer un code temporaire aléatoire cryptographiquement sûr (6 chiffres)
-        const token = crypto.randomInt(100000, 999999).toString();
-
-        // 3. Calculer le hash SHA-256 du code
-        const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-
-        // 4. Définir l'expiration à 15 minutes à partir de maintenant
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-
-        // 5. Invalider tout ancien jeton pour cet e-mail et insérer le nouveau
-        await pool.query('DELETE FROM password_resets WHERE email = $1', [cleanEmail]);
-        await pool.query(
-            `INSERT INTO password_resets (email, token_hash, expires_at)
-             VALUES ($1, $2, $3)`,
-            [cleanEmail, tokenHash, expiresAt]
-        );
-
-        // 6. Envoyer l'e-mail contenant le code en clair à l'utilisateur
-        const mailOptions = {
-            from: process.env.EMAIL_FROM || '"Alarm Security" <noreply@avempace-alarm.firebaseapp.com>',
-            to: cleanEmail,
-            subject: 'Réinitialisation de votre mot de passe',
-            html: `
-                <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
-                    <h2 style="color: #1E1E1E;">Réinitialisation de mot de passe</h2>
-                    <p>Bonjour <strong>${userName}</strong>,</p>
-                    <p>Vous avez demandé la réinitialisation de votre mot de passe pour l'application Avempace Control.</p>
-                    <p>Voici votre code de vérification temporaire :</p>
-                    <div style="text-align: center; margin: 30px 0;">
-                        <span style="font-size: 32px; font-weight: bold; letter-spacing: 6px; background-color: #f4f4f4; padding: 12px 24px; border-radius: 6px; border: 1px dashed #999;">
-                            ${token}
-                        </span>
-                    </div>
-                    <p style="color: #666; font-size: 13px;">Ce code est à usage unique et expirera dans <strong>15 minutes</strong>.</p>
-                    <p style="color: #999; font-size: 12px; margin-top: 30px;">Si vous n'êtes pas à l'origine de cette demande, veuillez ignorer ce message en toute sécurité.</p>
-                </div>
-            `
-        };
-
-        // Envoi asynchrone (ou log en mode développement si SMTP non configuré)
-        if (process.env.SMTP_USER) {
-            await mailTransporter.sendMail(mailOptions);
-            console.log(`[FORGOT_PASSWORD] E-mail envoyé avec succès à ${cleanEmail}`);
-        } else {
-            console.log(`[MODE DEV - SMTP NON CONFIGURÉ] Code pour ${cleanEmail} : ${token}`);
-        }
-
-        // Réponse standardisée
-        return res.status(200).json({
-            success: true,
-            message: 'Si cette adresse existe, un e-mail a été envoyé.'
-        });
-
-    } catch (error) {
-        console.error('Erreur /api/forgot-password :', error);
-        return res.status(500).json({
-            success: false,
-            message: 'Erreur interne lors du traitement de la demande'
-        });
-    }
-});
-
-
-// =====================================================
-// 2. ROUTE : VALIDATION DU CODE ET NOUVEAU MOT DE PASSE (RESET PASSWORD)
-// =====================================================
-app.post('/api/reset-password', async (req, res) => {
-    try {
-        const { email, token, newPassword } = req.body;
-
-        // Validation des champs reçus
-        if (!email || !token || !newPassword) {
-            return res.status(400).json({
-                success: false,
-                message: 'E-mail, code de réinitialisation et nouveau mot de passe sont obligatoires'
-            });
-        }
-
-        const cleanEmail = email.trim().toLowerCase();
-        const cleanToken = token.trim();
-
-        if (newPassword.length < 8) {
-            return res.status(400).json({
-                success: false,
-                message: 'Le nouveau mot de passe doit comporter au moins 8 caractères'
-            });
-        }
-
-        // 1. Calculer le hash SHA-256 du jeton fourni par l'utilisateur
-        const tokenHash = crypto.createHash('sha256').update(cleanToken).digest('hex');
-
-        // 2. Rechercher un jeton valide, non expiré et correspondant à cet e-mail
-        const resetQuery = await pool.query(
-            `SELECT id FROM password_resets 
-             WHERE email = $1 
-               AND token_hash = $2 
-               AND expires_at > NOW()`,
-            [cleanEmail, tokenHash]
-        );
-
-        if (resetQuery.rows.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: 'Code invalide ou expiré'
-            });
-        }
-
-        // 3. Hacher le nouveau mot de passe avec bcrypt (cost factor 12)
-        const passwordHash = await bcrypt.hash(newPassword, 12);
-
-        // 4. Mettre à jour le mot de passe dans la table users
-        await pool.query(
-            'UPDATE users SET password_hash = $1 WHERE email = $2',
-            [passwordHash, cleanEmail]
-        );
-
-        // 5. Supprimer immédiatement le jeton pour garantir l'USAGE UNIQUE
-        await pool.query('DELETE FROM password_resets WHERE email = $1', [cleanEmail]);
-
-        console.log(`[RESET_PASSWORD] Mot de passe réinitialisé avec succès pour ${cleanEmail}`);
-
-        return res.status(200).json({
-            success: true,
-            message: 'Votre mot de passe a été réinitialisé avec succès.'
-        });
-
-    } catch (error) {
-        console.error('Erreur /api/reset-password :', error);
-        return res.status(500).json({
-            success: false,
-            message: 'Erreur interne lors de la réinitialisation du mot de passe'
-        });
-    }
-});
-
-
 // =====================================================
 // GESTION DE L'AVATAR (CLOUDFLARE IMAGES & MODE LOCAL FALLBACK)
 // =====================================================
