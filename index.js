@@ -12,6 +12,7 @@ const multer = require('multer');
 const nodemailer = require('nodemailer');
 const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
+const { getMessaging } = require('firebase-admin/messaging');
 
 const pool = require('./db');
 const authMiddleware = require('./authMiddleware');
@@ -36,6 +37,7 @@ const mailTransporter = nodemailer.createTransport({
 // Initialisation sécurisée de Firebase Admin (si serviceAccountKey.json ou GOOGLE_APPLICATION_CREDENTIALS présent)
 let firebaseAdminReady = false;
 let firebaseAuth = null;
+let firebaseMessaging = null;
 
 try {
     const serviceAccountPath = path.join(__dirname, 'serviceAccountKey.json');
@@ -47,6 +49,7 @@ try {
             appInstance = initializeApp({ credential: cert(serviceAccount) });
         }
         firebaseAuth = getAuth(appInstance);
+        firebaseMessaging = getMessaging(appInstance);
         firebaseAdminReady = true;
         console.log('✓ [Firebase Admin] Initialisé avec serviceAccountKey.json (vérification serveur active)');
     } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
@@ -54,6 +57,7 @@ try {
             appInstance = initializeApp({ credential: applicationDefault() });
         }
         firebaseAuth = getAuth(appInstance);
+        firebaseMessaging = getMessaging(appInstance);
         firebaseAdminReady = true;
         console.log('✓ [Firebase Admin] Initialisé avec GOOGLE_APPLICATION_CREDENTIALS');
     } else {
@@ -61,6 +65,42 @@ try {
     }
 } catch (fbInitErr) {
     console.warn('⚠️ [Firebase Admin] Erreur initialisation :', fbInitErr.message);
+}
+
+/**
+ * Envoie une notification push FCM temps réel à l'application Android pour synchroniser
+ * immédiatement l'état (ARMÉ / DÉSARMÉ) sur AlarmControlActivity.
+ */
+async function sendDeviceStatusFcm(userId, deviceSn, status, title, body) {
+    if (!firebaseAdminReady || !firebaseMessaging) {
+        return { sent: false, reason: 'firebase_not_ready' };
+    }
+    try {
+        const userRes = await pool.query('SELECT fcm_token FROM users WHERE id = $1', [userId]);
+        const fcmToken = userRes.rows[0]?.fcm_token;
+        if (!fcmToken || !String(fcmToken).trim()) {
+            console.warn(`⚠️ [FCM] Aucun fcm_token enregistré pour user ${userId}`);
+            return { sent: false, reason: 'no_fcm_token' };
+        }
+        const messageId = await firebaseMessaging.send({
+            token: String(fcmToken).trim(),
+            data: {
+                device_sn: String(deviceSn),
+                user_id: String(userId),
+                status: String(status),
+                title: String(title),
+                body: String(body)
+            },
+            android: {
+                priority: 'high'
+            }
+        });
+        console.log(`✓ [FCM] Push statut "${status}" envoyé pour ${deviceSn} (user ${userId}, id=${messageId})`);
+        return { sent: true, messageId };
+    } catch (fcmErr) {
+        console.warn(`⚠️ [FCM] Échec envoi push statut "${status}" pour ${deviceSn} :`, fcmErr.message);
+        return { sent: false, error: fcmErr.message };
+    }
 }
 
 // Dossier public pour héberger les avatars en mode local
@@ -1234,12 +1274,22 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
         // Envoi MQTT
         const mqttResult = await sendDeviceCommand(serial, 'ARM', { user_id: req.user.userId });
 
+        // Notification FCM temps réel vers l'application Android (met à jour AlarmControlActivity)
+        const fcmResult = await sendDeviceStatusFcm(
+            req.user.userId,
+            serial,
+            'locked',
+            'ARMED DEVICE',
+            `Dispositif ${device.device_name || serial} armé`
+        );
+
         return res.status(200).json({
             success: true,
             message: 'Dispositif armé avec succès et commande MQTT transmise',
             device_sn: serial,
             command: 'ARM',
-            mqtt: mqttResult
+            mqtt: mqttResult,
+            fcm: fcmResult
         });
     } catch (error) {
         console.error('Erreur /api/device/arm :', error);
@@ -1295,12 +1345,22 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
         // Envoi MQTT
         const mqttResult = await sendDeviceCommand(serial, 'DISARM', { user_id: req.user.userId });
 
+        // Notification FCM temps réel vers l'application Android (met à jour AlarmControlActivity)
+        const fcmResult = await sendDeviceStatusFcm(
+            req.user.userId,
+            serial,
+            'unlocked',
+            'DESARMED DEVICE',
+            `Dispositif ${device.device_name || serial} désarmé`
+        );
+
         return res.status(200).json({
             success: true,
             message: 'Dispositif désarmé avec succès et commande MQTT transmise',
             device_sn: serial,
             command: 'DISARM',
-            mqtt: mqttResult
+            mqtt: mqttResult,
+            fcm: fcmResult
         });
     } catch (error) {
         console.error('Erreur /api/device/disarm :', error);
