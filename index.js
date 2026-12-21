@@ -771,31 +771,19 @@ app.post('/add_location', authMiddleware, async (req, res) => {
     }
 });
 
-// 2. Récupérer les emplacements avec leurs dispositifs groupés
-app.get('/my_locations', authMiddleware, async (req, res) => {
+
+// 2. Lister les emplacements de l'utilisateur (/list_locations)
+async function handleListLocations(req, res) {
     try {
         const userId = req.user.userId;
 
-        // Récupération des emplacements et agrégation JSON des dispositifs associés
         const result = await pool.query(
-            `SELECT 
+            `SELECT
                 l.id,
                 l.name,
                 l.address,
                 l.created_at,
-                COALESCE(
-                    json_agg(
-                        json_build_object(
-                            'id', d.id,
-                            'device_serial_nbr', d.device_serial_nbr,
-                            'device_name', d.device_name,
-                            'device_model', d.device_model,
-                            'device_status', d.device_status,
-                            'device_events', COALESCE(d.device_events, '[]'::jsonb)
-                        )
-                    ) FILTER (WHERE d.id IS NOT NULL),
-                    '[]'::json
-                ) AS devices
+                COUNT(d.id)::int AS devices_count
              FROM locations l
              LEFT JOIN devices d ON d.location_id = l.id AND d.user_id = $1
              WHERE l.user_id = $1
@@ -804,25 +792,19 @@ app.get('/my_locations', authMiddleware, async (req, res) => {
             [userId]
         );
 
-        // Récupérer également les dispositifs sans emplacement attribué
-        const unassigned = await pool.query(
-            `SELECT id, device_serial_nbr, device_name, device_model, device_status,
-                    COALESCE(device_events, '[]'::jsonb) AS device_events
-             FROM devices
-             WHERE user_id = $1 AND location_id IS NULL`,
-            [userId]
-        );
-
         return res.status(200).json({
             success: true,
-            locations: result.rows,
-            unassigned_devices: unassigned.rows
+            total_locations: result.rows.length,
+            locations: result.rows
         });
     } catch (error) {
-        console.error('Erreur /my_locations :', error);
+        console.error('Erreur /list_locations :', error);
         return res.status(500).json({ success: false, message: 'Erreur serveur' });
     }
-});
+}
+
+app.get('/list_locations', authMiddleware, handleListLocations);
+app.post('/list_locations', authMiddleware, handleListLocations);
 
 // 3. Assigner ou déplacer un dispositif vers un emplacement
 app.put('/assign_device_location', authMiddleware, async (req, res) => {
@@ -2060,157 +2042,62 @@ app.post('/api/exchange-auto-login', async (req, res) => {
     }
 });
 
-// Démarrage serveur (toujours placé APRÈS la déclaration de toutes les routes)
-app.listen(PORT, () => {
-    console.log(`Serveur démarré sur http://localhost:${PORT}`);
-    // Initialisation du client MQTT (connexion, écoute alarm_system, tables)
-    initMqtt();
-});
 // =====================================================
-// GESTION DE L'AVATAR (CLOUDFLARE IMAGES & MODE LOCAL FALLBACK)
+// GESTION DE L'AVATAR (MODE LOCAL)
 // =====================================================
 
-// 1. Demande d'URL de téléversement à usage unique (Cloudflare Images direct_upload OU mode local automatique)
-app.post("/api/profile/avatar/upload-url", authMiddleware, async (req, res) => {
-    try {
-        const hasCloudflare = process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN;
-
-        if (hasCloudflare) {
-            // Mode Cloudflare Images officiel
-            const response = await fetch(
-                `https://api.cloudflare.com/client/v4/accounts/${process.env.CF_ACCOUNT_ID}/images/v2/direct_upload`,
-                {
-                    method: "POST",
-                    headers: {
-                        Authorization: `Bearer ${process.env.CF_API_TOKEN}`,
-                    },
-                }
-            );
-
-            const data = await response.json();
-            if (!data.success) {
-                console.error("Erreur Cloudflare direct_upload :", data.errors);
-                return res.status(502).json({
-                    success: false,
-                    error: "Failed to get Cloudflare upload URL",
-                    details: data.errors
-                });
-            }
-
-            return res.json({
-                success: true,
-                uploadUrl: data.result.uploadURL,
-                imageId: data.result.id,
-            });
-        } else {
-            // Mode local automatique : fonctionne immédiatement sans configuration Cloudflare
-            const host = req.get('host') || 'localhost:3000';
-            const protocol = req.protocol || 'http';
-            const localImageId = `avatar_user_${req.user.userId}_${Date.now()}.jpg`;
-            const localUploadUrl = `${protocol}://${host}/api/profile/avatar/local-upload?filename=${localImageId}`;
-
-            console.log(`ℹ️ [AVATAR] Mode local activé (variables Cloudflare non définies). UploadUrl : ${localUploadUrl}`);
-            return res.json({
-                success: true,
-                uploadUrl: localUploadUrl,
-                imageId: localImageId
-            });
-        }
-    } catch (err) {
-        console.error("Erreur interne upload-url :", err.message);
-        return res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-// Endpoint recevant le téléversement multipart en mode local
-app.post("/api/profile/avatar/local-upload", uploadAvatarMiddleware.single('file'), (req, res) => {
+// Appel unique simplifié : upload + enregistrement BDD + suppression de l'ancien avatar en une seule requête
+app.post("/set_user_picture", authMiddleware, uploadAvatarMiddleware.single('file'), async (req, res) => {
     try {
         if (!req.file) {
-            return res.status(400).json({ success: false, error: "Aucun fichier image reçu" });
+            return res.status(400).json({
+                success: false,
+                message: "Aucun fichier image reçu (champ form-data attendu : 'file')"
+            });
         }
-        console.log(`✓ [AVATAR LOCAL] Fichier reçu avec succès : ${req.file.filename} (${req.file.size} octets)`);
-        return res.json({
-            success: true,
-            result: {
-                id: req.file.filename
-            }
-        });
-    } catch (err) {
-        console.error("Erreur upload local avatar :", err.message);
-        return res.status(500).json({ success: false, error: err.message });
-    }
-});
 
-// 2. Confirmer le téléversement, enregistrer le nouvel imageId en BDD et supprimer l'ancien avatar
-app.post("/api/profile/avatar/confirm", authMiddleware, async (req, res) => {
-    try {
-        const { imageId } = req.body;
         const userId = req.user.userId;
+        const imageId = req.file.filename;
+        const host = req.get('host') || `localhost:${PORT}`;
+        const protocol = req.protocol || 'http';
+        const avatarUrl = `${protocol}://${host}/public/uploads/avatars/${imageId}`;
 
-        if (!imageId || typeof imageId !== 'string') {
-            return res.status(400).json({ success: false, error: "imageId obligatoire" });
-        }
-
-        // Récupérer l'ancien avatar_image_id de l'utilisateur depuis la base de données
+        // Supprimer l'ancien avatar local s'il existe
         const userRes = await pool.query('SELECT avatar_image_id FROM users WHERE id = $1', [userId]);
         const oldImageId = userRes.rows.length > 0 ? userRes.rows[0].avatar_image_id : null;
-
-        let avatarUrl = "";
-        const host = req.get('host') || 'localhost:3000';
-        const protocol = req.protocol || 'http';
-
-        if (imageId.startsWith('avatar_user_') || imageId.startsWith('avatar-') || imageId.endsWith('.jpg') || imageId.endsWith('.png')) {
-            // Mode local : l'image est servie statiquement par Express
-            avatarUrl = `${protocol}://${host}/public/uploads/avatars/${imageId}`;
-
-            // Supprimer l'ancien fichier local s'il existe
-            if (oldImageId && oldImageId !== imageId && (oldImageId.startsWith('avatar_user_') || oldImageId.startsWith('avatar-'))) {
-                try {
-                    const oldFilePath = path.join(uploadsDir, oldImageId);
-                    if (fs.existsSync(oldFilePath)) {
-                        fs.unlinkSync(oldFilePath);
-                        console.log(`✓ [AVATAR LOCAL] Ancien avatar local supprimé : ${oldFilePath}`);
-                    }
-                } catch (delFileErr) {
-                    console.warn("⚠️ [AVATAR LOCAL] Erreur suppression ancien fichier :", delFileErr.message);
+        if (oldImageId && oldImageId !== imageId) {
+            try {
+                const oldFilePath = path.join(uploadsDir, oldImageId);
+                if (fs.existsSync(oldFilePath)) {
+                    fs.unlinkSync(oldFilePath);
                 }
-            }
-        } else {
-            // Mode Cloudflare Images
-            const accountHash = process.env.CF_ACCOUNT_HASH || '';
-            avatarUrl = `https://imagedelivery.net/${accountHash}/${imageId}/public`;
-
-            // Supprimer l'ancienne image de Cloudflare
-            if (oldImageId && oldImageId !== imageId && !oldImageId.startsWith('avatar_user_') && process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN) {
-                try {
-                    await fetch(
-                        `https://api.cloudflare.com/client/v4/accounts/${process.env.CF_ACCOUNT_ID}/images/v1/${oldImageId}`,
-                        {
-                            method: "DELETE",
-                            headers: { Authorization: `Bearer ${process.env.CF_API_TOKEN}` },
-                        }
-                    );
-                    console.log(`✓ [AVATAR] Ancien avatar Cloudflare supprimé : ${oldImageId}`);
-                } catch (delErr) {
-                    console.warn("⚠️ [Cloudflare] Échec de suppression de l'ancien avatar :", delErr.message);
-                }
+            } catch (delErr) {
+                console.warn("⚠️ [AVATAR] Erreur suppression ancien fichier :", delErr.message);
             }
         }
 
-        // Mise à jour de la base de données
         await pool.query(
             'UPDATE users SET avatar_image_id = $1, avatar_url = $2 WHERE id = $3',
             [imageId, avatarUrl, userId]
         );
 
-        console.log(`✓ [AVATAR] Nouvel avatar sauvegardé pour l'utilisateur ${userId} : ${avatarUrl}`);
+        console.log(`✓ [AVATAR] Photo de profil mise à jour via /set_user_picture pour user ${userId} : ${avatarUrl}`);
 
-        return res.json({
+        return res.status(200).json({
             success: true,
-            avatarUrl: avatarUrl
+            message: 'Photo de profil mise à jour avec succès',
+            imageId,
+            avatarUrl
         });
     } catch (err) {
-        console.error("Erreur interne confirm avatar :", err.message);
-        return res.status(500).json({ success: false, error: err.message });
+        console.error('Erreur /set_user_picture :', err.message);
+        return res.status(500).json({ success: false, message: err.message || 'Erreur interne du serveur' });
     }
+});
+
+// Démarrage serveur (toujours placé APRÈS la déclaration de toutes les routes)
+app.listen(PORT, () => {
+    console.log(`Serveur démarré sur http://localhost:${PORT}`);
+    // Initialisation du client MQTT (connexion, écoute alarm_system, tables)
+    initMqtt();
 });
