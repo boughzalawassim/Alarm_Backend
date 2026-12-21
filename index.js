@@ -522,6 +522,34 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
+// Déconnexion sécurisée : révoque le JWT actuel et efface le token FCM de l'utilisateur
+app.post('/api/logout', authMiddleware, async (req, res) => {
+    try {
+        const userId = req.user.userId;
+
+        if (req.token) {
+            authMiddleware.revokeToken(req.token, req.user.exp);
+        }
+
+        try {
+            await pool.query('UPDATE users SET fcm_token = NULL WHERE id = $1', [userId]);
+        } catch (fcmErr) {
+            console.warn(`⚠️ [LOGOUT] Erreur nettoyage fcm_token pour user ${userId} :`, fcmErr.message);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Déconnexion réussie'
+        });
+    } catch (error) {
+        console.error('Erreur /api/logout :', error.message);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la déconnexion'
+        });
+    }
+});
+
 app.get('/api/profile', authMiddleware, async (req, res) => {
     try {
         const result = await pool.query(
@@ -1133,6 +1161,66 @@ function formatDisarmModeLabel(rawMode) {
     return `par ${rawMode.trim()}`;
 }
 
+// 2.5. Vérifier le statut d'un dispositif (ARMED / DISARMED / ON_GOING + device_status brut)
+function mapDeviceStatusToState(rawStatus) {
+    const s = String(rawStatus || '').trim().toLowerCase();
+    if (s === 'locked' || s === 'lock' || s === 'armed') return 'ARMED';
+    if (s === 'alarm_ongoing' || s === 'on_going' || s === 'ongoing') return 'ON_GOING';
+    return 'DISARMED';
+}
+
+async function handleCheckDeviceStatus(req, res) {
+    try {
+        const serial = String(
+            req.params.serial ||
+            req.query.device_serial_nbr ||
+            req.query.device_sn ||
+            req.query.serial ||
+            (req.body && (req.body.device_serial_nbr || req.body.device_sn || req.body.serial)) ||
+            ''
+        ).trim();
+
+        if (!serial) {
+            return res.status(400).json({
+                success: false,
+                message: 'device_serial_nbr est obligatoire'
+            });
+        }
+
+        const result = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, device_status
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Dispositif introuvable ou non autorisé'
+            });
+        }
+
+        const device = result.rows[0];
+        return res.status(200).json({
+            success: true,
+            device_id: device.id,
+            device_serial_nbr: device.device_serial_nbr,
+            device_name: device.device_name,
+            device_status: device.device_status,
+            state: mapDeviceStatusToState(device.device_status)
+        });
+    } catch (error) {
+        console.error('Erreur /check_device_status :', error);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la vérification du statut du dispositif'
+        });
+    }
+}
+
+app.post('/check_device_status', authMiddleware, handleCheckDeviceStatus);
+
 // 3. Modifier le statut d'un dispositif (locked, unlocked, alarm_ongoing) et envoyer commande MQTT
 app.put('/update_device_status', authMiddleware, async (req, res) => {
     try {
@@ -1472,17 +1560,26 @@ app.post('/add_device_event', authMiddleware, async (req, res) => {
     }
 });
 
-// 5. Récupérer les événements d'un dispositif spécifique (table relationnelle 'events' + JSONB)
-app.get('/device_events/:serial', authMiddleware, async (req, res) => {
+// 5. Récupérer les événements d'un dispositif spécifique par son nom (device_name dans le body JSON)
+async function handleGetEvents(req, res) {
     try {
-        const { serial } = req.params;
+        const deviceName = String(
+            (req.body && (req.body.device_name || req.body.name)) || ''
+        ).trim();
         const userId = req.user.userId;
+
+        if (!deviceName) {
+            return res.status(400).json({
+                success: false,
+                message: 'device_name est obligatoire dans le body JSON'
+            });
+        }
 
         const devResult = await pool.query(
             `SELECT id, device_serial_nbr, device_name, COALESCE(device_events, '[]'::jsonb) AS device_events
              FROM devices
-             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
-            [serial.trim(), userId]
+             WHERE (UPPER(device_name) = UPPER($1) OR UPPER(device_serial_nbr) = UPPER($1)) AND user_id = $2`,
+            [deviceName, userId]
         );
 
         if (devResult.rows.length === 0) {
@@ -1502,7 +1599,7 @@ app.get('/device_events/:serial', authMiddleware, async (req, res) => {
                  FROM events
                  WHERE device_id = $1 OR UPPER(device_sn) = UPPER($2)
                  ORDER BY timestamp DESC`,
-                [device.id, serial.trim()]
+                [device.id, device.device_serial_nbr]
             );
             if (eventsResult.rows.length > 0) {
                 eventsList = eventsResult.rows;
@@ -1520,13 +1617,16 @@ app.get('/device_events/:serial', authMiddleware, async (req, res) => {
         });
 
     } catch (error) {
-        console.error('Erreur /device_events/:serial :', error);
+        console.error('Erreur /get_events :', error);
         return res.status(500).json({
             success: false,
             message: 'Erreur interne du serveur'
         });
     }
-});
+}
+
+app.post('/get_events', authMiddleware, handleGetEvents);
+app.get('/get_events', authMiddleware, handleGetEvents);
 
 // 6. Supprimer un dispositif
 app.post('/delete_device', authMiddleware, async (req, res) => {
