@@ -238,6 +238,45 @@ function sendDeviceCommand(deviceSn, command, extraData = {}) {
 }
 
 /**
+ * Publie la configuration système (capteurs, noms, délais) vers le dispositif via MQTT
+ * sur son topic dédié "avempace/<serial>".
+ */
+function sendDeviceConfiguration(serial, config) {
+    return new Promise((resolve, reject) => {
+        if (!mqttClient || !mqttClient.connected) {
+            console.warn('⚠️ [MQTT] Client non connecté. Impossible d\'envoyer la configuration.');
+            return reject(new Error('Broker MQTT non connecté'));
+        }
+
+        const cleanSn = String(serial).trim();
+        const alarmTopic = getDeviceCommandTopic(cleanSn);
+
+        const payload = {
+            device_sn: cleanSn,
+            command: 'SET_CONFIG',
+            config: config || {},
+            timestamp: new Date().toISOString(),
+            source: 'backend_server'
+        };
+
+        const messageStr = JSON.stringify(payload);
+
+        mqttClient.publish(alarmTopic, messageStr, { qos: 1 }, (err) => {
+            if (err) {
+                console.error(`❌ [MQTT] Erreur publication config vers ${alarmTopic} :`, err.message);
+                return reject(err);
+            }
+            console.log(`📤 [MQTT CONFIG] Configuration envoyée vers ${cleanSn} sur ${alarmTopic}`);
+            resolve({
+                success: true,
+                topic: alarmTopic,
+                payload
+            });
+        });
+    });
+}
+
+/**
  * Traite la mise à jour du statut d'un dispositif (Armé / Désarmé)
  * Reçu depuis MQTTX, un équipement IoT ou un contrôleur.
  *
@@ -553,6 +592,7 @@ function initMqtt() {
 module.exports = {
     initMqtt,
     sendDeviceCommand,
+    sendDeviceConfiguration,
     handleDeviceStatusChange,
     getDeviceCommandTopic,
     getDeviceStatusTopic,

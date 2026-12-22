@@ -16,7 +16,7 @@ const { getMessaging } = require('firebase-admin/messaging');
 
 const pool = require('./db');
 const authMiddleware = require('./authMiddleware');
-const { initMqtt, sendDeviceCommand } = require('./mqttService');
+const { initMqtt, sendDeviceCommand, sendDeviceConfiguration } = require('./mqttService');
 
 const app = express();
 const PORT = process.env.PORT || 8000;
@@ -154,6 +154,12 @@ async function ensureUserColumns() {
         } catch (err) {
             console.warn(`⚠️ [DB] Vérification ${col.name} :`, err.message);
         }
+    }
+    try {
+        await pool.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_configuration JSONB DEFAULT '{}'::jsonb;`);
+        console.log('✓ [DB] Colonne device_configuration prête dans la table devices');
+    } catch (err) {
+        console.warn('⚠️ [DB] Vérification device_configuration :', err.message);
     }
 }
 
@@ -1203,6 +1209,169 @@ async function handleCheckDeviceStatus(req, res) {
 
 app.post('/check_device_status', authMiddleware, handleCheckDeviceStatus);
 
+// 2.6. Lire et écrire la configuration système d'un dispositif (BDD + MQTT)
+function normalizeDeviceConfiguration(raw) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const clampInt = (val, min, max, fallback) => {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return fallback;
+        const i = Math.trunc(n);
+        return Math.min(max, Math.max(min, i));
+    };
+    const cleanStr = (val) => (typeof val === 'string' ? val.trim() : '');
+
+    const nb_mvt = clampInt(src.nb_mvt, 0, 3, 0);
+    const nb_mag = clampInt(src.nb_mag, 0, 3, 0);
+    const mag_main = clampInt(src.mag_main, 0, nb_mag, 0);
+    const arming_delay = clampInt(src.arming_delay, 0, 3600, 0);
+    const entry_delay = clampInt(src.entry_delay, 0, 3600, 0);
+
+    return {
+        nb_mvt,
+        nb_mag,
+        mag_main,
+        radar_name_1: cleanStr(src.radar_name_1),
+        radar_name_2: cleanStr(src.radar_name_2),
+        radar_name_3: cleanStr(src.radar_name_3),
+        mag_name_1: cleanStr(src.mag_name_1),
+        mag_name_2: cleanStr(src.mag_name_2),
+        mag_name_3: cleanStr(src.mag_name_3),
+        arming_delay,
+        entry_delay
+    };
+}
+
+async function handleSetDeviceConfiguration(req, res) {
+    try {
+        const body = req.body || {};
+        const serial = String(
+            req.params.serial ||
+            body.device_serial_nbr ||
+            body.device_sn ||
+            body.serial ||
+            ''
+        ).trim();
+
+        if (!serial) {
+            return res.status(400).json({
+                success: false,
+                message: 'device_serial_nbr est obligatoire'
+            });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Dispositif introuvable ou non autorisé'
+            });
+        }
+
+        const device = devRes.rows[0];
+        const rawConfig = (body.configuration && typeof body.configuration === 'object')
+            ? body.configuration
+            : (body.config && typeof body.config === 'object')
+                ? body.config
+                : body;
+
+        const configuration = normalizeDeviceConfiguration(rawConfig);
+
+        await pool.query(
+            `UPDATE devices
+             SET device_configuration = $1::jsonb
+             WHERE id = $2`,
+            [JSON.stringify(configuration), device.id]
+        );
+
+        let mqttResult;
+        try {
+            mqttResult = await sendDeviceConfiguration(device.device_serial_nbr, configuration);
+        } catch (mqttErr) {
+            mqttResult = { success: false, error: mqttErr.message };
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: mqttResult.success
+                ? 'Configuration enregistrée et transmise au dispositif via MQTT'
+                : 'Configuration enregistrée en base (MQTT indisponible)',
+            device_serial_nbr: device.device_serial_nbr,
+            device_name: device.device_name,
+            configuration,
+            mqtt: mqttResult
+        });
+    } catch (error) {
+        console.error('Erreur /set_device_configuration :', error);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de l’enregistrement de la configuration'
+        });
+    }
+}
+
+async function handleGetDeviceConfiguration(req, res) {
+    try {
+        const serial = String(
+            req.params.serial ||
+            req.query.device_serial_nbr ||
+            req.query.device_sn ||
+            req.query.serial ||
+            (req.body && (req.body.device_serial_nbr || req.body.device_sn || req.body.serial)) ||
+            ''
+        ).trim();
+
+        if (!serial) {
+            return res.status(400).json({
+                success: false,
+                message: 'device_serial_nbr est obligatoire'
+            });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, COALESCE(device_configuration, '{}'::jsonb) AS device_configuration
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Dispositif introuvable ou non autorisé'
+            });
+        }
+
+        const device = devRes.rows[0];
+        const configuration = normalizeDeviceConfiguration(device.device_configuration);
+
+        return res.status(200).json({
+            success: true,
+            device_id: device.id,
+            device_serial_nbr: device.device_serial_nbr,
+            device_name: device.device_name,
+            configuration
+        });
+    } catch (error) {
+        console.error('Erreur /get_device_configuration :', error);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la lecture de la configuration'
+        });
+    }
+}
+
+app.post('/set_device_configuration', authMiddleware, handleSetDeviceConfiguration);
+app.put('/set_device_configuration', authMiddleware, handleSetDeviceConfiguration);
+app.get('/get_device_configuration/:serial', authMiddleware, handleGetDeviceConfiguration);
+app.get('/get_device_configuration', authMiddleware, handleGetDeviceConfiguration);
+app.post('/get_device_configuration', authMiddleware, handleGetDeviceConfiguration);
+
 // 3. Modifier le statut d'un dispositif (locked, unlocked, alarm_ongoing) et envoyer commande MQTT
 app.put('/update_device_status', authMiddleware, async (req, res) => {
     try {
@@ -1344,6 +1513,19 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
         if (devCheck.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Dispositif introuvable ou non autorisé' });
         }
+
+        // 1- Ici vérifier le status online du dispositif dans la base de données
+        // Si dispositif offline, retourner directement une erreur à l'application "Dispositif hors ligne"
+        // sinon continuer le traitement
+
+        // 2- Appeler le controle du dispositif par mqtt
+
+        // 3- Attendre la répinse par mqtt du dispositif 
+
+        // Si le dispositif a répondu, interpréter son message (armement OK ou échec armement) et le retourner à l'application
+
+        // Si le disposif ne répond pas au bout de 10 secondes, retourner une erreur à l'application "Le dispositif ne répond pas"
+
 
         const device = devCheck.rows[0];
         const nowIso = new Date().toISOString();
