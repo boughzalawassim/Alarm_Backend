@@ -1418,7 +1418,7 @@ function sanitizeEepromPhone(raw) {
 
 function isValidEepromPhone(phone) {
     const digits = phone.startsWith('+') ? phone.slice(1) : phone;
-    return digits.length >= 6 && phone.length <= 13;
+    return digits.length >= 6 && phone.length <= 15;
 }
 
 function normalizeTelNumbers(raw) {
@@ -1508,7 +1508,7 @@ app.post('/add_tel_number', authMiddleware, async (req, res) => {
         if (!cleanPhone || !isValidEepromPhone(cleanPhone)) {
             return res.status(400).json({
                 success: false,
-                message: 'Numéro de téléphone invalide (min. 6 chiffres, max. 13 caractères pour EEPROM STM32)'
+                message: 'Numéro de téléphone invalide (min. 6 chiffres, max. 15 caractères pour EEPROM STM32)'
             });
         }
 
@@ -1601,7 +1601,7 @@ async function handleEditTelNumber(req, res) {
         if (cleanPhone && !isValidEepromPhone(cleanPhone)) {
             return res.status(400).json({
                 success: false,
-                message: 'Numéro de téléphone invalide (min. 6 chiffres, max. 13 caractères pour EEPROM STM32)'
+                message: 'Numéro de téléphone invalide (min. 6 chiffres, max. 15 caractères pour EEPROM STM32)'
             });
         }
 
