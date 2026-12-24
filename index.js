@@ -16,7 +16,7 @@ const { getMessaging } = require('firebase-admin/messaging');
 
 const pool = require('./db');
 const authMiddleware = require('./authMiddleware');
-const { initMqtt, sendDeviceCommand, sendDeviceConfiguration } = require('./mqttService');
+const { initMqtt, sendDeviceCommand, sendDeviceCommandAndWaitResponse, sendDeviceConfiguration, sendDevicePhoneNumber, requestDeviceTelNumbers } = require('./mqttService');
 
 const app = express();
 const PORT = process.env.PORT || 8000;
@@ -157,9 +157,12 @@ async function ensureUserColumns() {
     }
     try {
         await pool.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_configuration JSONB DEFAULT '{}'::jsonb;`);
-        console.log('✓ [DB] Colonne device_configuration prête dans la table devices');
+        await pool.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS tel_numbers JSONB DEFAULT '{"tel1":"","tel2":"","tel3":""}'::jsonb;`);
+        await pool.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS is_online BOOLEAN DEFAULT TRUE;`);
+        await pool.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP;`);
+        console.log('✓ [DB] Colonnes device_configuration, tel_numbers, is_online, last_seen prêtes dans la table devices');
     } catch (err) {
-        console.warn('⚠️ [DB] Vérification device_configuration :', err.message);
+        console.warn('⚠️ [DB] Vérification colonnes devices :', err.message);
     }
 }
 
@@ -778,7 +781,7 @@ app.post('/add_location', authMiddleware, async (req, res) => {
 });
 
 
-// 2. Lister les emplacements de l'utilisateur (/list_locations)
+// 2. Lister les emplacements de l'utilisateur (/list_locations) avec leurs dispositifs
 async function handleListLocations(req, res) {
     try {
         const userId = req.user.userId;
@@ -789,7 +792,21 @@ async function handleListLocations(req, res) {
                 l.name,
                 l.address,
                 l.created_at,
-                COUNT(d.id)::int AS devices_count
+                COUNT(d.id)::int AS devices_count,
+                COALESCE(
+                    json_agg(
+                        json_build_object(
+                            'id', d.id,
+                            'device_serial_nbr', d.device_serial_nbr,
+                            'device_name', d.device_name,
+                            'device_model', d.device_model,
+                            'device_status', d.device_status,
+                            'is_online', COALESCE(d.is_online, TRUE),
+                            'device_events', COALESCE(d.device_events, '[]'::jsonb)
+                        )
+                    ) FILTER (WHERE d.id IS NOT NULL),
+                    '[]'::json
+                ) AS devices
              FROM locations l
              LEFT JOIN devices d ON d.location_id = l.id AND d.user_id = $1
              WHERE l.user_id = $1
@@ -798,10 +815,20 @@ async function handleListLocations(req, res) {
             [userId]
         );
 
+        const unassigned = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, device_model, device_status,
+                    COALESCE(is_online, TRUE) AS is_online,
+                    COALESCE(device_events, '[]'::jsonb) AS device_events
+             FROM devices
+             WHERE user_id = $1 AND location_id IS NULL`,
+            [userId]
+        );
+
         return res.status(200).json({
             success: true,
             total_locations: result.rows.length,
-            locations: result.rows
+            locations: result.rows,
+            unassigned_devices: unassigned.rows
         });
     } catch (error) {
         console.error('Erreur /list_locations :', error);
@@ -1223,8 +1250,8 @@ function normalizeDeviceConfiguration(raw) {
     const nb_mvt = clampInt(src.nb_mvt, 0, 3, 0);
     const nb_mag = clampInt(src.nb_mag, 0, 3, 0);
     const mag_main = clampInt(src.mag_main, 0, nb_mag, 0);
-    const arming_delay = clampInt(src.arming_delay, 0, 3600, 0);
-    const entry_delay = clampInt(src.entry_delay, 0, 3600, 0);
+    const arming_delay = clampInt(src.arming_delay, 0, 255, 0);
+    const entry_delay = clampInt(src.entry_delay, 0, 255, 0);
 
     return {
         nb_mvt,
@@ -1372,6 +1399,384 @@ app.get('/get_device_configuration/:serial', authMiddleware, handleGetDeviceConf
 app.get('/get_device_configuration', authMiddleware, handleGetDeviceConfiguration);
 app.post('/get_device_configuration', authMiddleware, handleGetDeviceConfiguration);
 
+// 2.7. Gestion des 3 numéros de téléphone EEPROM (BDD + MQTT set_tel1 / set_tel2 / set_tel3)
+function sanitizeEepromPhone(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    let out = '';
+    for (let i = 0; i < trimmed.length; i++) {
+        const c = trimmed[i];
+        if (c >= '0' && c <= '9') {
+            out += c;
+        } else if (c === '+' && out.length === 0) {
+            out += c;
+        }
+    }
+    return out;
+}
+
+function isValidEepromPhone(phone) {
+    const digits = phone.startsWith('+') ? phone.slice(1) : phone;
+    return digits.length >= 6 && phone.length <= 13;
+}
+
+function normalizeTelNumbers(raw) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    return {
+        tel1: sanitizeEepromPhone(src.tel1 || ''),
+        tel2: sanitizeEepromPhone(src.tel2 || ''),
+        tel3: sanitizeEepromPhone(src.tel3 || '')
+    };
+}
+
+// Lister les numéros de téléphone configurés sur un dispositif
+async function handleListTelNumbers(req, res) {
+    try {
+        const serial = String(
+            req.params.serial ||
+            req.query.device_serial_nbr ||
+            req.query.device_sn ||
+            req.query.serial ||
+            (req.body && (req.body.device_serial_nbr || req.body.device_sn || req.body.serial)) ||
+            ''
+        ).trim();
+
+        if (!serial) {
+            return res.status(400).json({ success: false, message: 'device_serial_nbr est obligatoire' });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, is_online, COALESCE(tel_numbers, '{"tel1":"","tel2":"","tel3":""}'::jsonb) AS tel_numbers
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Dispositif introuvable ou non autorisé' });
+        }
+
+        const device = devRes.rows[0];
+        let telNumbers = normalizeTelNumbers(device.tel_numbers);
+        let source = 'database_cache';
+
+        // Si le dispositif est en ligne, lire en direct les 3 numéros depuis son EEPROM via MQTT ("get_tels", timeout 10s pour SIM800L)
+        if (device.is_online !== false) {
+            const liveReply = await requestDeviceTelNumbers(device.device_serial_nbr, 10000);
+            if (liveReply && liveReply.responded && liveReply.tel_numbers) {
+                telNumbers = normalizeTelNumbers(liveReply.tel_numbers);
+                source = 'stm32_eeprom';
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            device_serial_nbr: device.device_serial_nbr,
+            device_name: device.device_name,
+            source,
+            tel_numbers: telNumbers,
+            numbers: [
+                { slot: 1, number: telNumbers.tel1 },
+                { slot: 2, number: telNumbers.tel2 },
+                { slot: 3, number: telNumbers.tel3 }
+            ]
+        });
+    } catch (error) {
+        console.error('Erreur /list_tel_numbers :', error);
+        return res.status(500).json({ success: false, message: 'Erreur interne lors de la lecture des numéros' });
+    }
+}
+
+app.get('/list_tel_numbers/:serial', authMiddleware, handleListTelNumbers);
+app.get('/list_tel_numbers', authMiddleware, handleListTelNumbers);
+app.post('/list_tel_numbers', authMiddleware, handleListTelNumbers);
+
+// Ajouter un numéro de téléphone (slot libre automatique ou slot 1..3 précisé) + envoi MQTT EEPROM
+app.post('/add_tel_number', authMiddleware, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const serial = String(body.device_serial_nbr || body.device_sn || body.serial || '').trim();
+        const rawPhone = String(body.phone ?? body.tel ?? body.number ?? body.tel_number ?? '').trim();
+        const requestedSlot = body.slot !== undefined && body.slot !== null && body.slot !== '' ? Number(body.slot) : null;
+
+        if (!serial) {
+            return res.status(400).json({ success: false, message: 'device_serial_nbr est obligatoire' });
+        }
+
+        const cleanPhone = sanitizeEepromPhone(rawPhone);
+        if (!cleanPhone || !isValidEepromPhone(cleanPhone)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Numéro de téléphone invalide (min. 6 chiffres, max. 13 caractères pour EEPROM STM32)'
+            });
+        }
+
+        if (requestedSlot !== null && ![1, 2, 3].includes(requestedSlot)) {
+            return res.status(400).json({ success: false, message: 'slot invalide (attendu 1, 2 ou 3)' });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, COALESCE(tel_numbers, '{"tel1":"","tel2":"","tel3":""}'::jsonb) AS tel_numbers
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Dispositif introuvable ou non autorisé' });
+        }
+
+        const device = devRes.rows[0];
+        const telNumbers = normalizeTelNumbers(device.tel_numbers);
+
+        let targetSlot = requestedSlot;
+        if (targetSlot === null) {
+            if (!telNumbers.tel1) targetSlot = 1;
+            else if (!telNumbers.tel2) targetSlot = 2;
+            else if (!telNumbers.tel3) targetSlot = 3;
+            else {
+                return res.status(409).json({
+                    success: false,
+                    message: 'Les 3 emplacements EEPROM (tel1, tel2, tel3) sont déjà remplis. Utilisez /edit_tel_nmber pour en modifier un.'
+                });
+            }
+        } else if (telNumbers[`tel${targetSlot}`]) {
+            return res.status(409).json({
+                success: false,
+                message: `Le slot ${targetSlot} est déjà occupé (${telNumbers[`tel${targetSlot}`]}). Utilisez /edit_tel_nmber pour le modifier.`
+            });
+        }
+
+        telNumbers[`tel${targetSlot}`] = cleanPhone;
+
+        await pool.query(
+            `UPDATE devices SET tel_numbers = $1::jsonb WHERE id = $2`,
+            [JSON.stringify(telNumbers), device.id]
+        );
+        if (targetSlot === 1) {
+            await pool.query('UPDATE users SET phone = $1 WHERE id = $2', [cleanPhone || null, req.user.userId]);
+        }
+
+        let mqttResult;
+        try {
+            mqttResult = await sendDevicePhoneNumber(device.device_serial_nbr, targetSlot, cleanPhone);
+        } catch (mqttErr) {
+            mqttResult = { success: false, error: mqttErr.message };
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: mqttResult.success
+                ? `Numéro ajouté au slot ${targetSlot} et transmis à l'EEPROM via MQTT`
+                : `Numéro ajouté au slot ${targetSlot} en base (MQTT indisponible)`,
+            device_serial_nbr: device.device_serial_nbr,
+            slot: targetSlot,
+            phone: cleanPhone,
+            tel_numbers: telNumbers,
+            mqtt: mqttResult
+        });
+    } catch (error) {
+        console.error('Erreur /add_tel_number :', error);
+        return res.status(500).json({ success: false, message: 'Erreur interne lors de l’ajout du numéro' });
+    }
+});
+
+// Modifier (ou effacer si phone="") un numéro de téléphone existant (slot 1..3) + envoi MQTT EEPROM
+async function handleEditTelNumber(req, res) {
+    try {
+        const body = req.body || {};
+        const serial = String(body.device_serial_nbr || body.device_sn || body.serial || '').trim();
+        const slot = Number(body.slot);
+        const rawPhone = String(body.phone ?? body.tel ?? body.number ?? body.tel_number ?? '').trim();
+
+        if (!serial) {
+            return res.status(400).json({ success: false, message: 'device_serial_nbr est obligatoire' });
+        }
+        if (![1, 2, 3].includes(slot)) {
+            return res.status(400).json({ success: false, message: 'slot valide obligatoire (1, 2 ou 3)' });
+        }
+
+        const cleanPhone = sanitizeEepromPhone(rawPhone);
+        if (cleanPhone && !isValidEepromPhone(cleanPhone)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Numéro de téléphone invalide (min. 6 chiffres, max. 13 caractères pour EEPROM STM32)'
+            });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, COALESCE(tel_numbers, '{"tel1":"","tel2":"","tel3":""}'::jsonb) AS tel_numbers
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Dispositif introuvable ou non autorisé' });
+        }
+
+        const device = devRes.rows[0];
+        const telNumbers = normalizeTelNumbers(device.tel_numbers);
+        telNumbers[`tel${slot}`] = cleanPhone;
+
+        await pool.query(
+            `UPDATE devices SET tel_numbers = $1::jsonb WHERE id = $2`,
+            [JSON.stringify(telNumbers), device.id]
+        );
+        if (slot === 1) {
+            await pool.query('UPDATE users SET phone = $1 WHERE id = $2', [cleanPhone || null, req.user.userId]);
+        }
+
+        let mqttResult;
+        try {
+            mqttResult = await sendDevicePhoneNumber(device.device_serial_nbr, slot, cleanPhone);
+        } catch (mqttErr) {
+            mqttResult = { success: false, error: mqttErr.message };
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: mqttResult.success
+                ? (cleanPhone
+                    ? `Numéro du slot ${slot} mis à jour et transmis à l'EEPROM via MQTT`
+                    : `Numéro du slot ${slot} effacé et transmis à l'EEPROM via MQTT`)
+                : `Numéro du slot ${slot} mis à jour en base (MQTT indisponible)`,
+            device_serial_nbr: device.device_serial_nbr,
+            slot,
+            phone: cleanPhone,
+            tel_numbers: telNumbers,
+            mqtt: mqttResult
+        });
+    } catch (error) {
+        console.error('Erreur /edit_tel_nmber :', error);
+        return res.status(500).json({ success: false, message: 'Erreur interne lors de la modification du numéro' });
+    }
+}
+
+app.post('/edit_tel_nmber', authMiddleware, handleEditTelNumber);
+app.put('/edit_tel_nmber', authMiddleware, handleEditTelNumber);
+app.post('/edit_tel_number', authMiddleware, handleEditTelNumber);
+app.put('/edit_tel_number', authMiddleware, handleEditTelNumber);
+
+// Supprimer un numéro de téléphone dans l'EEPROM (par slot 1..3 ou par numéro) + envoi MQTT "set_tel<slot>:"
+async function handleDeleteTelNumber(req, res) {
+    try {
+        const body = req.body || {};
+        const serial = String(
+            req.params.serial ||
+            body.device_serial_nbr ||
+            body.device_sn ||
+            body.serial ||
+            ''
+        ).trim();
+        const requestedSlot = body.slot !== undefined && body.slot !== null && body.slot !== '' ? Number(body.slot) : null;
+        const rawPhone = String(body.phone ?? body.tel ?? body.number ?? body.tel_number ?? '').trim();
+        const cleanPhone = sanitizeEepromPhone(rawPhone);
+
+        if (!serial) {
+            return res.status(400).json({ success: false, message: 'device_serial_nbr est obligatoire' });
+        }
+        if (requestedSlot === null && !cleanPhone) {
+            return res.status(400).json({ success: false, message: 'slot (1, 2 ou 3) ou phone obligatoire' });
+        }
+        if (requestedSlot !== null && ![1, 2, 3].includes(requestedSlot)) {
+            return res.status(400).json({ success: false, message: 'slot invalide (attendu 1, 2 ou 3)' });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name, COALESCE(tel_numbers, '{"tel1":"","tel2":"","tel3":""}'::jsonb) AS tel_numbers
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Dispositif introuvable ou non autorisé' });
+        }
+
+        const device = devRes.rows[0];
+        const telNumbers = normalizeTelNumbers(device.tel_numbers);
+
+        let targetSlot = requestedSlot;
+        if (targetSlot === null) {
+            if (telNumbers.tel1 === cleanPhone) targetSlot = 1;
+            else if (telNumbers.tel2 === cleanPhone) targetSlot = 2;
+            else if (telNumbers.tel3 === cleanPhone) targetSlot = 3;
+            else {
+                return res.status(404).json({
+                    success: false,
+                    message: `Numéro ${cleanPhone} introuvable dans les slots EEPROM`
+                });
+            }
+        }
+
+        const deletedPhone = telNumbers[`tel${targetSlot}`] || '';
+        const prevTels = { ...telNumbers };
+
+        // Supprimer le slot ciblé puis compacter les numéros restants (sans trou : jamais tel3 si tel2 est vide)
+        const remaining = [1, 2, 3]
+            .filter((s) => s !== targetSlot)
+            .map((s) => telNumbers[`tel${s}`])
+            .filter((num) => Boolean(num && num.trim()));
+
+        const compactedTels = {
+            tel1: remaining[0] || '',
+            tel2: remaining[1] || '',
+            tel3: remaining[2] || ''
+        };
+
+        await pool.query(
+            `UPDATE devices SET tel_numbers = $1::jsonb WHERE id = $2`,
+            [JSON.stringify(compactedTels), device.id]
+        );
+        await pool.query('UPDATE users SET phone = $1 WHERE id = $2', [compactedTels.tel1 || null, req.user.userId]);
+
+        // Envoyer via MQTT vers l'EEPROM STM32 uniquement les slots modifiés (avec courte pause entre chaque envoi)
+        const mqttUpdates = [];
+        for (const s of [1, 2, 3]) {
+            const key = `tel${s}`;
+            if (prevTels[key] !== compactedTels[key] || s === targetSlot) {
+                if (mqttUpdates.length > 0) {
+                    await new Promise((r) => setTimeout(r, 250));
+                }
+                try {
+                    const resMqtt = await sendDevicePhoneNumber(device.device_serial_nbr, s, compactedTels[key]);
+                    mqttUpdates.push({ slot: s, ...resMqtt });
+                } catch (mqttErr) {
+                    mqttUpdates.push({ slot: s, success: false, error: mqttErr.message });
+                }
+            }
+        }
+        const mqttAllOk = mqttUpdates.length > 0 && mqttUpdates.every((u) => u.success);
+
+        return res.status(200).json({
+            success: true,
+            message: mqttAllOk
+                ? `Numéro du slot ${targetSlot} supprimé et EEPROM réorganisée via MQTT`
+                : `Numéro du slot ${targetSlot} supprimé en base (MQTT indisponible)`,
+            device_serial_nbr: device.device_serial_nbr,
+            slot: targetSlot,
+            deleted_phone: deletedPhone,
+            tel_numbers: compactedTels,
+            numbers: [
+                { slot: 1, number: compactedTels.tel1 },
+                { slot: 2, number: compactedTels.tel2 },
+                { slot: 3, number: compactedTels.tel3 }
+            ],
+            mqtt: mqttUpdates
+        });
+    } catch (error) {
+        console.error('Erreur /delete_tel_nmber :', error);
+        return res.status(500).json({ success: false, message: 'Erreur interne lors de la suppression du numéro' });
+    }
+}
+
+app.post('/delete_tel_nmber', authMiddleware, handleDeleteTelNumber);
+app.delete('/delete_tel_nmber', authMiddleware, handleDeleteTelNumber);
+app.post('/delete_tel_number', authMiddleware, handleDeleteTelNumber);
+app.delete('/delete_tel_number', authMiddleware, handleDeleteTelNumber);
+
 // 3. Modifier le statut d'un dispositif (locked, unlocked, alarm_ongoing) et envoyer commande MQTT
 app.put('/update_device_status', authMiddleware, async (req, res) => {
     try {
@@ -1470,7 +1875,7 @@ app.put('/update_device_status', authMiddleware, async (req, res) => {
 
         // Envoi de la commande MQTT vers le canal dédié "avempace/<serial_Nbr>" si armement ou désarmement
         let mqttSent = false;
-        if (cleanStatus === 'locked' || cleanStatus === 'unlocked') {
+        if (cleanStatu / s === 'locked' || cleanStatus === 'unlocked') {
             const command = cleanStatus === 'locked' ? 'ARM' : 'DISARM';
             try {
                 await sendDeviceCommand(device.device_serial_nbr, command, { user_id: req.user.userId });
@@ -1496,7 +1901,7 @@ app.put('/update_device_status', authMiddleware, async (req, res) => {
     }
 });
 
-// 3.1. Route dédiée : Armer le dispositif (via REST + MQTT "device_control")
+// 3.1. Route dédiée : Armer le dispositif (via REST + MQTT avec attente de réponse 10s)
 app.post('/api/device/arm', authMiddleware, async (req, res) => {
     try {
         const serial = (req.body.device_serial_nbr || req.body.device_sn || '').trim();
@@ -1504,9 +1909,11 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
             return res.status(400).json({ success: false, message: 'device_serial_nbr ou device_sn obligatoire' });
         }
 
-        // Vérification de la propriété du dispositif
+        // 1- Vérification de la propriété et du statut online du dispositif dans la base de données
         const devCheck = await pool.query(
-            `SELECT id, device_serial_nbr, device_name FROM devices WHERE device_serial_nbr = $1 AND user_id = $2`,
+            `SELECT id, device_serial_nbr, device_name, is_online
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
             [serial, req.user.userId]
         );
 
@@ -1514,28 +1921,55 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
             return res.status(404).json({ success: false, message: 'Dispositif introuvable ou non autorisé' });
         }
 
-        // 1- Ici vérifier le status online du dispositif dans la base de données
-        // Si dispositif offline, retourner directement une erreur à l'application "Dispositif hors ligne"
-        // sinon continuer le traitement
-
-        // 2- Appeler le controle du dispositif par mqtt
-
-        // 3- Attendre la répinse par mqtt du dispositif 
-
-        // Si le dispositif a répondu, interpréter son message (armement OK ou échec armement) et le retourner à l'application
-
-        // Si le disposif ne répond pas au bout de 10 secondes, retourner une erreur à l'application "Le dispositif ne répond pas"
-
-
         const device = devCheck.rows[0];
-        const nowIso = new Date().toISOString();
 
-        // Mise à jour DB (statut locked)
+        // 2- Si dispositif offline, retourner directement une erreur à l'application "Dispositif hors ligne"
+        if (device.is_online === false) {
+            return res.status(503).json({
+                success: false,
+                message: 'Dispositif hors ligne',
+                device_sn: device.device_serial_nbr,
+                online: false
+            });
+        }
+
+        // 3 & 4- Envoyer la commande ARM par MQTT et attendre la réponse du dispositif (timeout 10 secondes)
+        const mqttReply = await sendDeviceCommandAndWaitResponse(
+            device.device_serial_nbr,
+            'ARM',
+            { user_id: req.user.userId },
+            10000
+        );
+
+        // 5- Si le dispositif ne répond pas au bout de 10 secondes
+        if (!mqttReply.responded || mqttReply.timeout) {
+            return res.status(504).json({
+                success: false,
+                message: 'Le dispositif ne répond pas',
+                device_sn: device.device_serial_nbr,
+                command: 'ARM',
+                timeout: true
+            });
+        }
+
+        // 6- Interpréter la réponse du dispositif : échec d'armement
+        if (!mqttReply.armed) {
+            return res.status(409).json({
+                success: false,
+                message: mqttReply.reason || "Échec de l'armement du dispositif",
+                device_sn: device.device_serial_nbr,
+                command: 'ARM',
+                device_response: mqttReply.data || mqttReply.raw
+            });
+        }
+        /////////////////////////////////////////
+        // 5- Armement OK : mise à jour DB (statut locked) + événement + notification FCM
+        const nowIso = new Date().toISOString();
         const statusEvent = {
             id: `evt_${Date.now()}`,
             event_type: 'STATUS_LOCKED',
             title: 'Système armé',
-            description: 'Armement demandé via l\'application mobile',
+            description: 'Système armé par application',
             timestamp: nowIso,
             severity: 'info'
         };
@@ -1548,30 +1982,26 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
             [JSON.stringify([statusEvent]), device.id]
         );
 
-        await pool.query(
+        /*await pool.query(
             `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
-             VALUES ($1, $2, 'STATUS_LOCKED', 'Système armé', 'Armement demandé via l''application mobile', $3, 'info')`,
-            [device.id, serial, nowIso]
-        );
+             VALUES ($1, $2, 'STATUS_LOCKED', 'Système armé', 'Système armé par application', $3, 'info')`,
+            [device.id, device.device_serial_nbr, nowIso]
+        );*/
 
-        // Envoi MQTT
-        const mqttResult = await sendDeviceCommand(serial, 'ARM', { user_id: req.user.userId });
-
-        // Notification FCM temps réel vers l'application Android (met à jour AlarmControlActivity)
         const fcmResult = await sendDeviceStatusFcm(
             req.user.userId,
-            serial,
+            device.device_serial_nbr,
             'locked',
             'ARMED DEVICE',
-            `Dispositif ${device.device_name || serial} armé`
+            `Dispositif ${device.device_name || device.device_serial_nbr} armé`
         );
 
         return res.status(200).json({
             success: true,
-            message: 'Dispositif armé avec succès et commande MQTT transmise',
-            device_sn: serial,
+            message: 'Armement OK : dispositif armé avec succès',
+            device_sn: device.device_serial_nbr,
             command: 'ARM',
-            mqtt: mqttResult,
+            device_response: mqttReply.data || mqttReply.raw,
             fcm: fcmResult
         });
     } catch (error) {
@@ -1580,7 +2010,7 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
     }
 });
 
-// 3.2. Route dédiée : Désarmer le dispositif (via REST + MQTT "device_control")
+// 3.1. Route dédiée : Désarmer le dispositif (via REST + MQTT avec attente de réponse 10s)
 app.post('/api/device/disarm', authMiddleware, async (req, res) => {
     try {
         const serial = (req.body.device_serial_nbr || req.body.device_sn || '').trim();
@@ -1588,9 +2018,11 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
             return res.status(400).json({ success: false, message: 'device_serial_nbr ou device_sn obligatoire' });
         }
 
-        // Vérification de la propriété du dispositif
+        // 1- Vérification de la propriété et du statut online du dispositif dans la base de données
         const devCheck = await pool.query(
-            `SELECT id, device_serial_nbr, device_name FROM devices WHERE device_serial_nbr = $1 AND user_id = $2`,
+            `SELECT id, device_serial_nbr, device_name, is_online
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
             [serial, req.user.userId]
         );
 
@@ -1599,14 +2031,55 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
         }
 
         const device = devCheck.rows[0];
-        const nowIso = new Date().toISOString();
 
-        // Mise à jour DB (statut unlocked)
+        // 2- Si dispositif offline, retourner directement une erreur à l'application "Dispositif hors ligne"
+        if (device.is_online === false) {
+            return res.status(503).json({
+                success: false,
+                message: 'Dispositif hors ligne',
+                device_sn: device.device_serial_nbr,
+                online: false
+            });
+        }
+
+        // 3 & 4- Envoyer la commande DISARM par MQTT et attendre la réponse du dispositif (timeout 10 secondes)
+        const mqttReply = await sendDeviceCommandAndWaitResponse(
+            device.device_serial_nbr,
+            'DISARM',
+            { user_id: req.user.userId },
+            10000
+        );
+
+        // 6- Si le dispositif ne répond pas au bout de 10 secondes
+        if (!mqttReply.responded || mqttReply.timeout) {
+            return res.status(504).json({
+                success: false,
+                message: 'Le dispositif ne répond pas',
+                device_sn: device.device_serial_nbr,
+                command: 'DISARM',
+                timeout: true
+            });
+        }
+
+        // 5- Interpréter la réponse du dispositif : échec d'armement
+        if (!mqttReply.disarmed) {
+            return res.status(409).json({
+                success: false,
+                message: mqttReply.reason || "Échec du désarmement du dispositif",
+                device_sn: device.device_serial_nbr,
+                command: 'DISARM',
+                device_response: mqttReply.data || mqttReply.raw
+            });
+        }
+
+        ///////////////////////////////////////////////////////////////////////////////////////////////////
+        // 5- Désasrmement OK : mise à jour DB (statut locked) + événement + notification FCM
+        const nowIso = new Date().toISOString();
         const statusEvent = {
             id: `evt_${Date.now()}`,
             event_type: 'STATUS_UNLOCKED',
             title: 'Système désarmé',
-            description: 'Désarmement demandé via l\'application mobile',
+            description: 'Système désarmé par application',
             timestamp: nowIso,
             severity: 'info'
         };
@@ -1619,30 +2092,26 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
             [JSON.stringify([statusEvent]), device.id]
         );
 
-        await pool.query(
+ /*       await pool.query(
             `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
-             VALUES ($1, $2, 'STATUS_UNLOCKED', 'Système désarmé', 'Désarmement demandé via l''application mobile', $3, 'info')`,
-            [device.id, serial, nowIso]
+             VALUES ($1, $2, 'STATUS_UNLOCKED', 'Système désarmé', 'Système désarmé par application', $3, 'info')`,
+            [device.id, device.device_serial_nbr, nowIso]
         );
-
-        // Envoi MQTT
-        const mqttResult = await sendDeviceCommand(serial, 'DISARM', { user_id: req.user.userId });
-
-        // Notification FCM temps réel vers l'application Android (met à jour AlarmControlActivity)
+*/
         const fcmResult = await sendDeviceStatusFcm(
             req.user.userId,
-            serial,
+            device.device_serial_nbr,
             'unlocked',
             'DESARMED DEVICE',
-            `Dispositif ${device.device_name || serial} désarmé`
+            `Dispositif ${device.device_name || device.device_serial_nbr} désarmé`
         );
 
         return res.status(200).json({
             success: true,
-            message: 'Dispositif désarmé avec succès et commande MQTT transmise',
-            device_sn: serial,
+            message: 'Désarmement OK : dispositif désarmé avec succès',
+            device_sn: device.device_serial_nbr,
             command: 'DISARM',
-            mqtt: mqttResult,
+            device_response: mqttReply.data || mqttReply.raw,
             fcm: fcmResult
         });
     } catch (error) {
@@ -1650,7 +2119,6 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
         return res.status(500).json({ success: false, message: error.message || 'Erreur interne du serveur' });
     }
 });
-
 // 4. Ajouter un événement au journal du dispositif
 app.post('/add_device_event', authMiddleware, async (req, res) => {
     try {
@@ -1792,6 +2260,74 @@ async function handleGetEvents(req, res) {
 app.post('/get_events', authMiddleware, handleGetEvents);
 app.get('/get_events', authMiddleware, handleGetEvents);
 
+// 5b. Supprimer toutes les notifications / événements d'un dispositif
+async function handleClearEvents(req, res) {
+    try {
+        const body = req.body || {};
+        const identifier = String(
+            req.params.serial ||
+            body.device_serial_nbr ||
+            body.device_sn ||
+            body.device_name ||
+            body.serial ||
+            ''
+        ).trim();
+
+        if (!identifier) {
+            return res.status(400).json({
+                success: false,
+                message: 'device_serial_nbr est obligatoire'
+            });
+        }
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name
+             FROM devices
+             WHERE (UPPER(device_serial_nbr) = UPPER($1) OR UPPER(device_name) = UPPER($1))
+               AND user_id = $2`,
+            [identifier, req.user.userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Dispositif introuvable ou non autorisé'
+            });
+        }
+
+        const device = devRes.rows[0];
+
+        await pool.query(
+            `UPDATE devices SET device_events = '[]'::jsonb WHERE id = $1`,
+            [device.id]
+        );
+
+        try {
+            await pool.query(
+                `DELETE FROM events WHERE device_id = $1 OR UPPER(device_sn) = UPPER($2)`,
+                [device.id, device.device_serial_nbr]
+            );
+        } catch (eventsErr) {
+            console.warn('⚠️ [DB] Suppression table events ignorée :', eventsErr.message);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Notifications supprimées avec succès',
+            device_serial_nbr: device.device_serial_nbr
+        });
+    } catch (error) {
+        console.error('Erreur /clear_events :', error);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la suppression des notifications'
+        });
+    }
+}
+
+app.post('/clear_events', authMiddleware, handleClearEvents);
+app.delete('/clear_events', authMiddleware, handleClearEvents);
+
 // 6. Supprimer un dispositif
 app.post('/delete_device', authMiddleware, async (req, res) => {
     try {
@@ -1838,6 +2374,177 @@ app.post('/delete_device', authMiddleware, async (req, res) => {
         });
     }
 });
+
+// 7. Renommer un dispositif
+async function handleRenameDevice(req, res) {
+    try {
+        const body = req.body || {};
+        const serial = String(body.device_serial_nbr || body.device_sn || '').trim();
+        const newName = String(body.device_name || body.new_name || body.name || '').trim();
+
+        if (!serial || !newName) {
+            return res.status(400).json({
+                success: false,
+                message: 'Numéro de série et nouveau nom obligatoires'
+            });
+        }
+
+        if (newName.length > 100) {
+            return res.status(400).json({
+                success: false,
+                message: 'Le nom du dispositif ne doit pas dépasser 100 caractères'
+            });
+        }
+
+        const userId = req.user.userId;
+
+        const result = await pool.query(
+            `UPDATE devices
+             SET device_name = $1
+             WHERE UPPER(device_serial_nbr) = UPPER($2)
+               AND user_id = $3
+             RETURNING id, device_serial_nbr, device_name, device_model, device_status`,
+            [newName, serial, userId]
+        );
+
+        if (result.rowCount === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Dispositif introuvable ou non associé à votre compte'
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Dispositif renommé avec succès',
+            device: result.rows[0]
+        });
+
+    } catch (error) {
+        console.error('Erreur /rename_device :', error);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne du serveur'
+        });
+    }
+}
+
+app.put('/rename_device', authMiddleware, handleRenameDevice);
+app.post('/rename_device', authMiddleware, handleRenameDevice);
+
+// 8. Réinitialiser les paramètres système et les numéros de téléphone EEPROM d'un dispositif
+async function handleResetSettings(req, res) {
+    try {
+        const body = req.body || {};
+        const serial = String(
+            req.params.serial ||
+            body.device_serial_nbr ||
+            body.device_sn ||
+            body.serial ||
+            ''
+        ).trim();
+
+        if (!serial) {
+            return res.status(400).json({
+                success: false,
+                message: 'device_serial_nbr est obligatoire'
+            });
+        }
+
+        const userId = req.user.userId;
+
+        const devRes = await pool.query(
+            `SELECT id, device_serial_nbr, device_name
+             FROM devices
+             WHERE UPPER(device_serial_nbr) = UPPER($1) AND user_id = $2`,
+            [serial, userId]
+        );
+
+        if (devRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'Dispositif introuvable ou non associé à votre compte'
+            });
+        }
+
+        const device = devRes.rows[0];
+
+        // Valeurs par défaut identiques à setEEpromDefaultValues() du firmware STM32
+        const defaultConfiguration = {
+            nb_mag: 1,
+            nb_mvt: 0,
+            mag_main: 1,
+            radar_name_1: '',
+            radar_name_2: '',
+            radar_name_3: '',
+            mag_name_1: 'M0',
+            mag_name_2: '',
+            mag_name_3: '',
+            arming_delay: 0,
+            entry_delay: 0
+        };
+        const emptyTels = { tel1: '', tel2: '', tel3: '' };
+
+        // 1. Réinitialiser la configuration et les numéros en base PostgreSQL
+        await pool.query(
+            `UPDATE devices
+             SET device_configuration = $1::jsonb,
+                 tel_numbers = $2::jsonb
+             WHERE id = $3`,
+            [JSON.stringify(defaultConfiguration), JSON.stringify(emptyTels), device.id]
+        );
+
+        await pool.query(
+            `UPDATE users SET phone = NULL WHERE id = $1`,
+            [userId]
+        );
+
+        // 2. Transmettre la réinitialisation à l'EEPROM du STM32 via MQTT
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const mqttStatus = { config: false, tel1: false, tel2: false, tel3: false, errors: [] };
+
+        try {
+            const cfgRes = await sendDeviceConfiguration(device.device_serial_nbr, defaultConfiguration);
+            mqttStatus.config = !!(cfgRes && cfgRes.success);
+        } catch (err) {
+            mqttStatus.errors.push(`config: ${err.message}`);
+        }
+
+        for (const slot of [1, 2, 3]) {
+            await sleep(150);
+            try {
+                const telRes = await sendDevicePhoneNumber(device.device_serial_nbr, slot, '');
+                mqttStatus[`tel${slot}`] = !!(telRes && telRes.success);
+            } catch (err) {
+                mqttStatus.errors.push(`tel${slot}: ${err.message}`);
+            }
+        }
+
+        const allSent = mqttStatus.config && mqttStatus.tel1 && mqttStatus.tel2 && mqttStatus.tel3;
+
+        return res.status(200).json({
+            success: true,
+            message: allSent
+                ? 'Paramètres et numéros de téléphone réinitialisés avec succès dans l\'EEPROM'
+                : 'Paramètres et numéros réinitialisés en base (synchronisation MQTT partielle ou indisponible)',
+            device_serial_nbr: device.device_serial_nbr,
+            device_name: device.device_name,
+            configuration: defaultConfiguration,
+            tel_numbers: emptyTels,
+            mqtt: mqttStatus
+        });
+    } catch (error) {
+        console.error('Erreur /reset_settings :', error);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la réinitialisation des paramètres'
+        });
+    }
+}
+
+app.post('/reset_settings', authMiddleware, handleResetSettings);
+app.put('/reset_settings', authMiddleware, handleResetSettings);
+app.delete('/reset_settings', authMiddleware, handleResetSettings);
 
 // Note : utilise `mailTransporter` déjà configuré en haut de index.js.
 // Si tu n'as pas encore défini mailTransporter, décommente le bloc ci-dessous :
@@ -2280,6 +2987,6 @@ app.post("/set_user_picture", authMiddleware, uploadAvatarMiddleware.single('fil
 // Démarrage serveur (toujours placé APRÈS la déclaration de toutes les routes)
 app.listen(PORT, () => {
     console.log(`Serveur démarré sur http://localhost:${PORT}`);
-    // Initialisation du client MQTT (connexion, écoute alarm_system, tables)
-    initMqtt();
+    // Initialisation du client MQTT (connexion, écoute alarm_system, tables + notifications FCM)
+    initMqtt({ sendDeviceStatusFcm });
 });

@@ -1,6 +1,13 @@
 require('dotenv').config();
 const mqtt = require('mqtt');
+const { EventEmitter } = require('events');
 const pool = require('./db');
+
+const deviceResponseEmitter = new EventEmitter();
+deviceResponseEmitter.setMaxListeners(100);
+const telResponseEmitter = new EventEmitter();
+telResponseEmitter.setMaxListeners(100);
+const inFlightTelRequests = new Map();
 
 // Configuration du Broker MQTT depuis .env
 const BROKER_URL = process.env.MQTT_BROKER_URL || 'mqtt://92.222.10.139:1883';
@@ -24,12 +31,22 @@ function getDeviceAlarmTopic(serial) {
 }
 
 function extractSerialFromDeviceTopic(topic) {
-    if (!topic || !topic.startsWith(DEVICE_TOPIC_PREFIX)) return null;
-    const parts = topic.substring(DEVICE_TOPIC_PREFIX.length).split('/');
-    return parts.length >= 2 && parts[0].trim() ? parts[0].trim() : null;
+    if (!topic) return null;
+    if (topic.startsWith(DEVICE_TOPIC_PREFIX)) {
+        const parts = topic.substring(DEVICE_TOPIC_PREFIX.length).split('/');
+        return parts.length >= 2 && parts[0].trim() ? parts[0].trim() : null;
+    }
+    if (topic.startsWith('avempace/')) {
+        const parts = topic.substring('avempace/'.length).split('/').filter(Boolean);
+        if (parts.length >= 1 && parts[0].toLowerCase() !== 'devices') {
+            return parts[0].trim();
+        }
+    }
+    return null;
 }
 
 let mqttClient = null;
+let statusFcmNotifier = null;
 
 /**
  * Initialise les tables nécessaires dans la base de données PostgreSQL
@@ -238,8 +255,10 @@ function sendDeviceCommand(deviceSn, command, extraData = {}) {
 }
 
 /**
- * Publie la configuration système (capteurs, noms, délais) vers le dispositif via MQTT
- * sur son topic dédié "avempace/<serial>".
+ * Publie la configuration système (capteurs, noms, délais) vers l'EEPROM du dispositif STM32 via MQTT
+ * Topic : "avempace/<serial>"
+ * Format STM32 (mqtt.c -> MQTT_HandleSetConfigCommand) :
+ *   set_config:<nbMag>;<nbMvt>;<magMain>;<armingSec>;<entrySec>;<r1>;<r2>;<r3>;<m1>;<m2>;<m3>
  */
 function sendDeviceConfiguration(serial, config) {
     return new Promise((resolve, reject) => {
@@ -250,29 +269,296 @@ function sendDeviceConfiguration(serial, config) {
 
         const cleanSn = String(serial).trim();
         const alarmTopic = getDeviceCommandTopic(cleanSn);
+        const c = (config && typeof config === 'object') ? config : {};
 
-        const payload = {
-            device_sn: cleanSn,
-            command: 'SET_CONFIG',
-            config: config || {},
-            timestamp: new Date().toISOString(),
-            source: 'backend_server'
-        };
+        const cleanName = (val) => String(val || '')
+            .replace(/[;\r\n]/g, '')
+            .trim()
+            .slice(0, 15);
 
-        const messageStr = JSON.stringify(payload);
+        const nbMag = Math.min(3, Math.max(0, Math.trunc(Number(c.nb_mag) || 0)));
+        const nbMvt = Math.min(3, Math.max(0, Math.trunc(Number(c.nb_mvt) || 0)));
+        const magMain = Math.min(nbMag, Math.max(0, Math.trunc(Number(c.mag_main) || 0)));
+        const armingSec = Math.min(255, Math.max(0, Math.trunc(Number(c.arming_delay) || 0)));
+        const entrySec = Math.min(255, Math.max(0, Math.trunc(Number(c.entry_delay) || 0)));
 
-        mqttClient.publish(alarmTopic, messageStr, { qos: 1 }, (err) => {
+        const payload = [
+            `set_config:${nbMag}`,
+            nbMvt,
+            magMain,
+            armingSec,
+            entrySec,
+            cleanName(c.radar_name_1),
+            cleanName(c.radar_name_2),
+            cleanName(c.radar_name_3),
+            cleanName(c.mag_name_1),
+            cleanName(c.mag_name_2),
+            cleanName(c.mag_name_3)
+        ].join(';');
+
+        mqttClient.publish(alarmTopic, payload, { qos: 0 }, (err) => {
             if (err) {
                 console.error(`❌ [MQTT] Erreur publication config vers ${alarmTopic} :`, err.message);
                 return reject(err);
             }
-            console.log(`📤 [MQTT CONFIG] Configuration envoyée vers ${cleanSn} sur ${alarmTopic}`);
+            console.log(`📤 [MQTT CONFIG] "${payload}" envoyé vers ${cleanSn} sur ${alarmTopic}`);
             resolve({
                 success: true,
                 topic: alarmTopic,
                 payload
             });
         });
+    });
+}
+
+/**
+ * Envoie l'heure locale Tunisie (Africa/Tunis, UTC+1) vers l'horloge RTC du STM32 via MQTT
+ * Topic : "avempace/<serial>" | Payload STM32 : "set_time:YY;MM;DD;HH;MM;SS"
+ */
+function sendDeviceCurrentTime(serial) {
+    if (!mqttClient || !mqttClient.connected) return;
+    const cleanSn = String(serial || '').trim();
+    if (!cleanSn) return;
+
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Tunis',
+        year: '2-digit',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+    }).formatToParts(new Date());
+
+    const get = (type) => {
+        const p = parts.find((x) => x.type === type);
+        return p ? p.value : '00';
+    };
+
+    const hh = get('hour') === '24' ? '00' : get('hour');
+    const payload = `set_time:${get('year')};${get('month')};${get('day')};${hh};${get('minute')};${get('second')}`;
+    const alarmTopic = getDeviceCommandTopic(cleanSn);
+
+    mqttClient.publish(alarmTopic, payload, { qos: 0 }, (err) => {
+        if (err) {
+            console.warn(`⚠️ [MQTT TIME] Erreur envoi heure vers ${cleanSn} :`, err.message);
+        } else {
+            console.log(`🕒 [MQTT TIME] "${payload}" envoyé vers ${cleanSn} sur ${alarmTopic}`);
+        }
+    });
+}
+
+/**
+ * Publie un numéro de téléphone vers l'EEPROM du dispositif STM32 via MQTT
+ * Topic : "avempace/<serial>" | Payload STM32 : "set_tel1:<num>", "set_tel2:<num>", "set_tel3:<num>"
+ */
+function sendDevicePhoneNumber(serial, slot, phone) {
+    return new Promise((resolve, reject) => {
+        if (!mqttClient || !mqttClient.connected) {
+            console.warn('⚠️ [MQTT] Client non connecté. Impossible d\'envoyer le numéro de téléphone.');
+            return reject(new Error('Broker MQTT non connecté'));
+        }
+
+        const slotNum = Number(slot);
+        if (![1, 2, 3].includes(slotNum)) {
+            return reject(new Error('Slot téléphone invalide (attendu 1, 2 ou 3)'));
+        }
+
+        const cleanSn = String(serial).trim();
+        const cleanPhone = String(phone || '').trim();
+        const alarmTopic = getDeviceCommandTopic(cleanSn);
+        const payload = `set_tel${slotNum}:${cleanPhone}`;
+
+        mqttClient.publish(alarmTopic, payload, { qos: 0 }, (err) => {
+            if (err) {
+                console.error(`❌ [MQTT] Erreur publication ${payload} vers ${alarmTopic} :`, err.message);
+                return reject(err);
+            }
+            console.log(`📤 [MQTT PHONE] "${payload}" envoyé vers ${cleanSn} sur ${alarmTopic}`);
+            resolve({
+                success: true,
+                topic: alarmTopic,
+                payload
+            });
+        });
+    });
+}
+
+/**
+ * Demande en direct au STM32 de lire ses 3 numéros de téléphone en EEPROM ("get_tels")
+ * et attend la réponse JSON sur "avempace/devices/<serial>/tels" (timeout 5s par défaut).
+ */
+function requestDeviceTelNumbers(serial, timeoutMs = 5000) {
+    const cleanSn = String(serial).trim();
+    const eventKey = cleanSn.toUpperCase();
+
+    // Si une requête "get_tels" est déjà en cours pour ce dispositif, partager la même promesse
+    if (inFlightTelRequests.has(eventKey)) {
+        return inFlightTelRequests.get(eventKey);
+    }
+
+    const promise = new Promise((resolve) => {
+        if (!mqttClient || !mqttClient.connected) {
+            return resolve({ responded: false, error: 'Broker MQTT non connecté' });
+        }
+
+        const alarmTopic = getDeviceCommandTopic(cleanSn);
+        let settled = false;
+        let timer = null;
+
+        const cleanup = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            telResponseEmitter.removeListener(eventKey, onTelsReply);
+            inFlightTelRequests.delete(eventKey);
+        };
+
+        const onTelsReply = (telNumbers) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve({ responded: true, tel_numbers: telNumbers });
+        };
+
+        telResponseEmitter.on(eventKey, onTelsReply);
+
+        timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve({ responded: false, timeout: true });
+        }, timeoutMs);
+
+        mqttClient.publish(alarmTopic, 'get_tels', { qos: 0 }, (err) => {
+            if (err && !settled) {
+                settled = true;
+                cleanup();
+                resolve({ responded: false, error: err.message });
+            } else if (!err) {
+                console.log(`📤 [MQTT PHONE] "get_tels" envoyé vers ${cleanSn} sur ${alarmTopic}`);
+            }
+        });
+    });
+
+    inFlightTelRequests.set(eventKey, promise);
+    return promise;
+}
+
+/**
+ * Interprète la réponse MQTT du dispositif suite à une commande ARM ou DISARM.
+ */
+function interpretCommandResponse(command, rawText, data) {
+    const cmd = String(command || '').trim().toUpperCase();
+    const text = String(rawText || '').trim().toLowerCase();
+    const statusStr = String(
+        (data && (data.status || data.result || data.action || data.event_type || data.message || data.error)) || ''
+    ).trim().toLowerCase();
+    const combined = `${text} ${statusStr}`.trim();
+
+    if (
+        (data && (data.success === false || data.ok === false || Boolean(data.error))) ||
+        /\b(fail|failed|echec|échec|error|erreur|ko|nok|refus|refused|denied|open|ouvert)\b/i.test(combined)
+    ) {
+        const reason = (data && (data.message || data.error || data.reason))
+            ? String(data.message || data.error || data.reason)
+            : (cmd === 'DISARM' ? 'Échec du désarmement du dispositif' : "Échec de l'armement du dispositif");
+        return { armed: false, disarmed: false, reason };
+    }
+
+    if (cmd === 'DISARM') {
+        if (
+            (data && (data.success === true || data.ok === true)) ||
+            /\b(unlocked|unlock|disarmed|disarm|disarm_ok|status_unlocked|désarmé|desarme|désarmement ok|ok)\b/i.test(combined)
+        ) {
+            return { armed: false, disarmed: true, reason: 'Désarmement OK' };
+        }
+        if (/\b(armed|locked|lock|status_locked|armé)\b/i.test(combined)) {
+            return { armed: true, disarmed: false, reason: 'Échec du désarmement : le dispositif est resté armé' };
+        }
+        return { armed: false, disarmed: false, reason: `Réponse inattendue du dispositif : ${rawText || JSON.stringify(data)}` };
+    }
+
+    // Commande ARM (par défaut)
+    if (
+        (data && (data.success === true || data.ok === true)) ||
+        /\b(armed|arm_ok|arm ok|locked|lock|status_locked|armement ok|armé|ok)\b/i.test(combined)
+    ) {
+        return { armed: true, disarmed: false, reason: 'Armement OK' };
+    }
+
+    if (/\b(unlocked|unlock|disarmed|disarm|désarmé|desarme)\b/i.test(combined)) {
+        return { armed: false, disarmed: true, reason: "Échec de l'armement : le dispositif est resté désarmé" };
+    }
+
+    return { armed: false, disarmed: false, reason: `Réponse inattendue du dispositif : ${rawText || JSON.stringify(data)}` };
+}
+
+/**
+ * Envoie une commande MQTT vers le dispositif puis attend sa réponse MQTT jusqu'à timeoutMs (10s par défaut).
+ */
+async function sendDeviceCommandAndWaitResponse(serial, command, extraData = {}, timeoutMs = 10000) {
+    const cleanSn = String(serial).trim();
+    const eventKey = cleanSn.toUpperCase();
+
+    return new Promise(async (resolve, reject) => {
+        let settled = false;
+        let timer = null;
+
+        const cleanup = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            deviceResponseEmitter.removeListener(eventKey, onDeviceReply);
+        };
+
+        const onDeviceReply = ({ topic, raw, data }) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            const interpreted = interpretCommandResponse(command, raw, data);
+            resolve({
+                responded: true,
+                timeout: false,
+                armed: interpreted.armed,
+                disarmed: interpreted.disarmed,
+                reason: interpreted.reason,
+                topic,
+                raw,
+                data
+            });
+        };
+
+        // Enregistrer l'écouteur AVANT l'envoi MQTT pour éviter toute condition de course
+        deviceResponseEmitter.on(eventKey, onDeviceReply);
+
+        timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve({
+                responded: false,
+                timeout: true,
+                armed: false,
+                disarmed: false,
+                reason: 'Le dispositif ne répond pas'
+            });
+        }, timeoutMs);
+
+        try {
+            const mqttSendResult = await sendDeviceCommand(cleanSn, command, extraData);
+            // Attacher les infos d'envoi si une réponse arrive ensuite (stocké sur l'écouteur via closure non bloquante)
+            void mqttSendResult;
+        } catch (sendErr) {
+            if (!settled) {
+                settled = true;
+                cleanup();
+                reject(sendErr);
+            }
+        }
     });
 }
 
@@ -444,6 +730,16 @@ async function handleDeviceStatusChange(data, topic, packet) {
         await client.query('COMMIT');
         console.log(`[${nowIso}] ✅ [MQTT UPDATE] Dispositif "${cleanSn}" mis à jour : "${targetStatus}" | MsgID: "${clientMsgId}" | MsgTimestamp: "${msgTimestamp}" | Canal: "${topic}"`);
 
+        // Notification Firebase FCM vers l'application Android lors d'un armement/désarmement par keypad, mobile ou alarme
+        if (statusFcmNotifier && device.user_id && (modeLabel !== 'par application' || targetStatus === 'alarm_ongoing')) {
+            const fcmTitle = targetStatus === 'alarm_ongoing'
+                ? 'ALARME EN COURS'
+                : (isArm ? 'ARMED DEVICE' : 'DESARMED DEVICE');
+            statusFcmNotifier(device.user_id, cleanSn, targetStatus, fcmTitle, eventDesc).catch((fcmErr) => {
+                console.warn('⚠️ [MQTT FCM] Erreur envoi notification Firebase :', fcmErr.message);
+            });
+        }
+
         // Diffusion immédiate vers l'application mobile Android (canal dédié dispositif et device_status)
         const broadcastPayload = JSON.stringify({
             device_sn: cleanSn,
@@ -480,7 +776,10 @@ async function handleDeviceStatusChange(data, topic, packet) {
 /**
  * Initialise et démarre la connexion MQTT
  */
-function initMqtt() {
+function initMqtt(optionsOrCallbacks = {}) {
+    if (optionsOrCallbacks && typeof optionsOrCallbacks.sendDeviceStatusFcm === 'function') {
+        statusFcmNotifier = optionsOrCallbacks.sendDeviceStatusFcm;
+    }
     initDatabaseTables();
 
     const options = {
@@ -498,12 +797,18 @@ function initMqtt() {
     mqttClient.on('connect', () => {
         console.log(`✅ [MQTT] Connecté avec succès au broker ${BROKER_URL}`);
 
-        // Souscription STRICTE aux canaux d'entrée (commandes, alarmes et retours dédiés par numéro de série)
+        // Souscription STRICTE aux canaux d'entrée (commandes, alarmes, connectivité LWT et retours dédiés par numéro de série)
         const inputTopics = [
             TOPIC_CONTROL,
+            TOPIC_STATUS,
             TOPIC_ALARM,
+            'avempace/+',
+            'avempace/+/+',
             `${DEVICE_TOPIC_PREFIX}+/status`,
-            `${DEVICE_TOPIC_PREFIX}+/alarm`
+            `${DEVICE_TOPIC_PREFIX}+/response`,
+            `${DEVICE_TOPIC_PREFIX}+/alarm`,
+            `${DEVICE_TOPIC_PREFIX}+/connectivity`,
+            `${DEVICE_TOPIC_PREFIX}+/tels`
         ];
         inputTopics.forEach(topicName => {
             mqttClient.subscribe(topicName, { qos: 1 }, (err) => {
@@ -549,10 +854,19 @@ function initMqtt() {
                         source: 'stm32_device'
                     };
                 } else {
-                    return;
+                    data = {
+                        device_sn: topicSerial,
+                        message: messageString,
+                        source: 'stm32_device'
+                    };
                 }
             } else {
                 throw new Error('Payload non-JSON sur topic partagé');
+            }
+
+            // Ignorer silencieusement l'écho des commandes texte set_tel / set_config / set_time / get_tels envoyées par le serveur
+            if (/^(set_tel[1-3]:|set_config:|set_time:|get_tels$)/i.test(messageString)) {
+                return;
             }
 
             // Ignorer silencieusement l'écho des messages publiés par le serveur Node lui-même
@@ -561,6 +875,98 @@ function initMqtt() {
             }
 
             console.log(`[${logTimestamp}] 📥 [MQTT IN] Topic: "${topic}" | QoS: ${qos} | Dup: ${dup} | PktID: ${pktId} | Raw: ${messageString}`);
+
+            // 0. Gestion dédiée des messages de connectivité / LWT ("avempace/devices/<SERIAL>/connectivity")
+            if (topic.endsWith('/connectivity') || (data && typeof data.online === 'boolean')) {
+                const connSn = (data && (data.device_sn || data.device_serial_nbr || data.serial_nbr)) || topicSerial;
+                if (connSn) {
+                    const cleanConnSn = String(connSn).trim();
+                    const isOnline = (data && typeof data.online === 'boolean')
+                        ? data.online
+                        : messageString.toLowerCase() === 'online' || messageString.toLowerCase() === 'true';
+
+                    const updRes = await pool.query(
+                        `UPDATE devices SET is_online = $1, last_seen = NOW()
+                         WHERE UPPER(device_serial_nbr) = UPPER($2)
+                         RETURNING user_id, device_name`,
+                        [isOnline, cleanConnSn]
+                    );
+                    console.log(`[${logTimestamp}] ${isOnline ? '🟢 [MQTT ONLINE]' : '🔴 [MQTT OFFLINE / LWT]'} Dispositif "${cleanConnSn}" -> is_online = ${isOnline}`);
+
+                    // Synchroniser immédiatement l'horloge RTC du STM32 dès qu'il passe en ligne
+                    if (isOnline) {
+                        setTimeout(() => sendDeviceCurrentTime(cleanConnSn), 400);
+                    }
+
+                    // Notifier immédiatement l'application Android via Firebase FCM
+                    if (statusFcmNotifier && updRes.rows.length > 0) {
+                        for (const row of updRes.rows) {
+                            if (row.user_id) {
+                                const fcmStatus = isOnline ? 'device_online' : 'device_offline';
+                                const fcmTitle = isOnline ? 'DISPOSITIF EN LIGNE' : 'DISPOSITIF HORS LIGNE';
+                                const fcmBody = isOnline ? 'Le dispositif répond à nouveau' : 'Le dispositif ne répond pas';
+                                statusFcmNotifier(row.user_id, cleanConnSn, fcmStatus, fcmTitle, fcmBody).catch((fcmErr) => {
+                                    console.warn('⚠️ [MQTT FCM] Erreur envoi connectivité :', fcmErr.message);
+                                });
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // 0b. Synchronisation des 3 numéros de téléphone EEPROM ("avempace/devices/<SERIAL>/tels")
+            if (topic.endsWith('/tels') && data && typeof data === 'object') {
+                const telsSn = (data.device_sn || data.device_serial_nbr || data.serial_nbr || topicSerial || '').toString().trim();
+                if (telsSn) {
+                    const syncedTels = {
+                        tel1: typeof data.tel1 === 'string' ? data.tel1.trim() : '',
+                        tel2: typeof data.tel2 === 'string' ? data.tel2.trim() : '',
+                        tel3: typeof data.tel3 === 'string' ? data.tel3.trim() : ''
+                    };
+                    const telsUpdRes = await pool.query(
+                        `UPDATE devices
+                         SET tel_numbers = $1::jsonb,
+                             is_online = TRUE,
+                             last_seen = NOW()
+                         WHERE UPPER(device_serial_nbr) = UPPER($2)
+                         RETURNING user_id`,
+                        [JSON.stringify(syncedTels), telsSn]
+                    );
+                    if (telsUpdRes.rows.length > 0 && telsUpdRes.rows[0].user_id) {
+                        await pool.query(
+                            `UPDATE users SET phone = $1 WHERE id = $2`,
+                            [syncedTels.tel1 || null, telsUpdRes.rows[0].user_id]
+                        );
+                    }
+                    console.log(`[${logTimestamp}] 📞 [MQTT TELS] EEPROM synchronisée pour "${telsSn}" :`, syncedTels);
+                    telResponseEmitter.emit(telsSn.toUpperCase(), syncedTels);
+                }
+                return;
+            }
+
+            // Notifier tout appel REST en attente d'une réponse MQTT pour ce dispositif
+            const replySn = (data && (data.device_sn || data.device_serial_nbr || data.serial_nbr || data.serial || data.deviceId || data.device)) || topicSerial;
+            if (replySn) {
+                const cleanReplySn = String(replySn).trim();
+                const replyKey = cleanReplySn.toUpperCase();
+                const hadPendingRestCommand = deviceResponseEmitter.listenerCount(replyKey) > 0;
+                deviceResponseEmitter.emit(replyKey, {
+                    topic,
+                    raw: messageString,
+                    data
+                });
+                pool.query(
+                    `UPDATE devices SET is_online = TRUE, last_seen = NOW() WHERE UPPER(device_serial_nbr) = UPPER($1)`,
+                    [cleanReplySn]
+                ).catch(() => {});
+
+                // Si /api/device/arm ou /api/device/disarm attendait cette réponse,
+                // la route REST enregistre déjà l'événement unique et envoie la notification FCM -> éviter le doublon
+                if (hadPendingRestCommand && !(topic === TOPIC_ALARM || (topicSerial && topic.endsWith('/alarm')))) {
+                    return;
+                }
+            }
 
             // 1. Tenter d'abord de traiter le message comme un changement de statut (ARM / DISARM)
             const handled = await handleDeviceStatusChange(data, topic, packet);
@@ -592,7 +998,10 @@ function initMqtt() {
 module.exports = {
     initMqtt,
     sendDeviceCommand,
+    sendDeviceCommandAndWaitResponse,
     sendDeviceConfiguration,
+    sendDevicePhoneNumber,
+    requestDeviceTelNumbers,
     handleDeviceStatusChange,
     getDeviceCommandTopic,
     getDeviceStatusTopic,
