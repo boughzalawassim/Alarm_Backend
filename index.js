@@ -531,34 +531,6 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
-// Déconnexion sécurisée : révoque le JWT actuel et efface le token FCM de l'utilisateur
-app.post('/api/logout', authMiddleware, async (req, res) => {
-    try {
-        const userId = req.user.userId;
-
-        if (req.token) {
-            authMiddleware.revokeToken(req.token, req.user.exp);
-        }
-
-        try {
-            await pool.query('UPDATE users SET fcm_token = NULL WHERE id = $1', [userId]);
-        } catch (fcmErr) {
-            console.warn(`⚠️ [LOGOUT] Erreur nettoyage fcm_token pour user ${userId} :`, fcmErr.message);
-        }
-
-        return res.status(200).json({
-            success: true,
-            message: 'Déconnexion réussie'
-        });
-    } catch (error) {
-        console.error('Erreur /api/logout :', error.message);
-        return res.status(500).json({
-            success: false,
-            message: 'Erreur interne lors de la déconnexion'
-        });
-    }
-});
-
 app.get('/api/profile', authMiddleware, async (req, res) => {
     try {
         const result = await pool.query(
@@ -2981,6 +2953,34 @@ app.post("/set_user_picture", authMiddleware, uploadAvatarMiddleware.single('fil
     } catch (err) {
         console.error('Erreur /set_user_picture :', err.message);
         return res.status(500).json({ success: false, message: err.message || 'Erreur interne du serveur' });
+    }
+});
+
+// Déconnexion sécurisée : révoque le JWT actuel et efface le token FCM de l'utilisateur
+app.post('/api/logout', authMiddleware, async (req, res) => {
+    try {
+        const userId = req.user.userId;
+
+        if (req.token) {
+            authMiddleware.revokeToken(req.token, req.user.exp);
+        }
+
+        try {
+            await pool.query('UPDATE users SET fcm_token = NULL WHERE id = $1', [userId]);
+        } catch (fcmErr) {
+            console.warn(`⚠️ [LOGOUT] Erreur nettoyage fcm_token pour user ${userId} :`, fcmErr.message);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Déconnexion réussie'
+        });
+    } catch (error) {
+        console.error('Erreur /api/logout :', error.message);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la déconnexion'
+        });
     }
 });
 
