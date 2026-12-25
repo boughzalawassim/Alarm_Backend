@@ -752,13 +752,19 @@ async function handleDeviceStatusChange(data, topic, packet) {
         console.log(`[${nowIso}] ✅ [MQTT UPDATE] Dispositif "${cleanSn}" mis à jour : "${targetStatus}" | MsgID: "${clientMsgId}" | MsgTimestamp: "${msgTimestamp}" | Canal: "${topic}"`);
 
         // Notification Firebase FCM vers l'application Android lors d'un armement/désarmement par keypad, mobile ou alarme
-        if (statusFcmNotifier && device.user_id && (modeLabel !== 'par application' || targetStatus === 'alarm_ongoing')) {
-            const fcmTitle = targetStatus === 'alarm_ongoing'
-                ? 'ALARME EN COURS'
-                : (isArm ? 'ARMED DEVICE' : 'DESARMED DEVICE');
-            statusFcmNotifier(device.user_id, cleanSn, targetStatus, fcmTitle, eventDesc).catch((fcmErr) => {
-                console.warn('⚠️ [MQTT FCM] Erreur envoi notification Firebase :', fcmErr.message);
-            });
+        if (modeLabel !== 'par application' || targetStatus === 'alarm_ongoing') {
+            if (!statusFcmNotifier) {
+                console.warn(`⚠️ [MQTT FCM] statusFcmNotifier non configuré pour "${targetStatus}" (${cleanSn})`);
+            } else if (!device.user_id) {
+                console.warn(`⚠️ [MQTT FCM] user_id manquant en base pour "${cleanSn}" : notification "${targetStatus}" non envoyée`);
+            } else {
+                const fcmTitle = targetStatus === 'alarm_ongoing'
+                    ? 'ALARME EN COURS'
+                    : (isArm ? 'ARMED DEVICE' : 'DESARMED DEVICE');
+                statusFcmNotifier(device.user_id, cleanSn, targetStatus, fcmTitle, eventDesc).catch((fcmErr) => {
+                    console.warn('⚠️ [MQTT FCM] Erreur envoi notification Firebase :', fcmErr.message);
+                });
+            }
         }
 
         // Diffusion immédiate vers l'application mobile Android (canal dédié dispositif et device_status)

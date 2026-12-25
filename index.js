@@ -73,6 +73,7 @@ try {
  */
 async function sendDeviceStatusFcm(userId, deviceSn, status, title, body) {
     if (!firebaseAdminReady || !firebaseMessaging) {
+        console.warn(`⚠️ [FCM] Impossible d'envoyer "${status}" pour ${deviceSn} : Firebase Admin non initialisé (serviceAccountKey.json manquant ?)`);
         return { sent: false, reason: 'firebase_not_ready' };
     }
     try {
