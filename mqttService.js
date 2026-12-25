@@ -935,7 +935,7 @@ function initMqtt(optionsOrCallbacks = {}) {
                 }
                 return;
             }
-
+/*
             // 0b. Synchronisation des 3 numéros de téléphone EEPROM ("avempace/devices/<SERIAL>/tels")
             if (topic.endsWith('/tels') && data && typeof data === 'object') {
                 const telsSn = (data.device_sn || data.device_serial_nbr || data.serial_nbr || topicSerial || '').toString().trim();
@@ -965,7 +965,7 @@ function initMqtt(optionsOrCallbacks = {}) {
                 }
                 return;
             }
-
+*/
             // Notifier tout appel REST en attente d'une réponse MQTT pour ce dispositif
             const replySn = (data && (data.device_sn || data.device_serial_nbr || data.serial_nbr || data.serial || data.deviceId || data.device)) || topicSerial;
             if (replySn) {
