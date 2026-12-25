@@ -168,6 +168,18 @@ async function handleAlarmEvent(data) {
 
             console.log(`🚨 [MQTT ALARM] Événement ID ${insertedEvent.rows[0].id} injecté pour le dispositif ${cleanSn} (Statut: ${newStatus})`);
 
+            if (isAlarmCritical && statusFcmNotifier && deviceRes.rows[0].user_id) {
+                statusFcmNotifier(
+                    deviceRes.rows[0].user_id,
+                    cleanSn,
+                    'alarm_ongoing',
+                    'ALARME EN COURS',
+                    cleanDesc || 'Alarme activée sur le dispositif'
+                ).catch((fcmErr) => {
+                    console.warn('⚠️ [MQTT FCM] Erreur envoi notification alarme :', fcmErr.message);
+                });
+            }
+
             if (isAlarmCritical && mqttClient && mqttClient.connected) {
                 const alarmBroadcast = JSON.stringify({
                     device_sn: cleanSn,
@@ -642,9 +654,18 @@ async function handleDeviceStatusChange(data, topic, packet) {
         const device = devRes.rows[0];
 
         // Éviter le retraitement si le dispositif est déjà dans le statut demandé (évite les doublons)
+        // Exception : pour "alarm_ongoing", relancer tout de même la notification FCM sirène sur le smartphone
         if (device.device_status === targetStatus) {
             console.log(`[${logNow}] ℹ️ [MQTT] Doublon ignoré : "${cleanSn}" est déjà à l'état "${targetStatus}" (MsgID: ${clientMsgId}, topic: "${topic}")`);
             await client.query('ROLLBACK');
+            if (targetStatus === 'alarm_ongoing' && statusFcmNotifier && device.user_id) {
+                const retryDesc = (typeof data.description === 'string' && data.description.trim())
+                    ? data.description.trim()
+                    : 'Alarme activée sur le dispositif';
+                statusFcmNotifier(device.user_id, cleanSn, 'alarm_ongoing', 'ALARME EN COURS', retryDesc).catch((fcmErr) => {
+                    console.warn('⚠️ [MQTT FCM] Erreur renvoi notification alarme :', fcmErr.message);
+                });
+            }
             return true;
         }
 
