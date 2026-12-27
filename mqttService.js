@@ -978,15 +978,6 @@ function initMqtt(optionsOrCallbacks = {}) {
                 const cleanReplySn = String(replySn).trim();
                 const replyKey = cleanReplySn.toUpperCase();
                 const hadPendingRestCommand = deviceResponseEmitter.listenerCount(replyKey) > 0;
-                if (hadPendingRestCommand) {
-                    const rawReplyStatus = String((data && (data.status || data.action || data.command)) || '').toLowerCase();
-                    const replyTarget = (rawReplyStatus.includes('disarm') || rawReplyStatus.includes('unlock'))
-                        ? 'unlocked'
-                        : ((rawReplyStatus.includes('arm') || rawReplyStatus.includes('lock')) ? 'locked' : null);
-                    if (replyTarget) {
-                        markRestCommandHandled(cleanReplySn, replyTarget);
-                    }
-                }
                 deviceResponseEmitter.emit(replyKey, {
                     topic,
                     raw: messageString,
