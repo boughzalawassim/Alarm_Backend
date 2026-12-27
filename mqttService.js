@@ -941,43 +941,52 @@ function initMqtt(optionsOrCallbacks = {}) {
                 }
                 return;
             }
-/*
-            // 0b. Synchronisation des 3 numéros de téléphone EEPROM ("avempace/devices/<SERIAL>/tels")
-            if (topic.endsWith('/tels') && data && typeof data === 'object') {
-                const telsSn = (data.device_sn || data.device_serial_nbr || data.serial_nbr || topicSerial || '').toString().trim();
-                if (telsSn) {
-                    const syncedTels = {
-                        tel1: typeof data.tel1 === 'string' ? data.tel1.trim() : '',
-                        tel2: typeof data.tel2 === 'string' ? data.tel2.trim() : '',
-                        tel3: typeof data.tel3 === 'string' ? data.tel3.trim() : ''
-                    };
-                    const telsUpdRes = await pool.query(
-                        `UPDATE devices
-                         SET tel_numbers = $1::jsonb,
-                             is_online = TRUE,
-                             last_seen = NOW()
-                         WHERE UPPER(device_serial_nbr) = UPPER($2)
-                         RETURNING user_id`,
-                        [JSON.stringify(syncedTels), telsSn]
-                    );
-                    if (telsUpdRes.rows.length > 0 && telsUpdRes.rows[0].user_id) {
-                        await pool.query(
-                            `UPDATE users SET phone = $1 WHERE id = $2`,
-                            [syncedTels.tel1 || null, telsUpdRes.rows[0].user_id]
-                        );
-                    }
-                    console.log(`[${logTimestamp}] 📞 [MQTT TELS] EEPROM synchronisée pour "${telsSn}" :`, syncedTels);
-                    telResponseEmitter.emit(telsSn.toUpperCase(), syncedTels);
-                }
-                return;
-            }
-*/
+            /*
+                        // 0b. Synchronisation des 3 numéros de téléphone EEPROM ("avempace/devices/<SERIAL>/tels")
+                        if (topic.endsWith('/tels') && data && typeof data === 'object') {
+                            const telsSn = (data.device_sn || data.device_serial_nbr || data.serial_nbr || topicSerial || '').toString().trim();
+                            if (telsSn) {
+                                const syncedTels = {
+                                    tel1: typeof data.tel1 === 'string' ? data.tel1.trim() : '',
+                                    tel2: typeof data.tel2 === 'string' ? data.tel2.trim() : '',
+                                    tel3: typeof data.tel3 === 'string' ? data.tel3.trim() : ''
+                                };
+                                const telsUpdRes = await pool.query(
+                                    `UPDATE devices
+                                     SET tel_numbers = $1::jsonb,
+                                         is_online = TRUE,
+                                         last_seen = NOW()
+                                     WHERE UPPER(device_serial_nbr) = UPPER($2)
+                                     RETURNING user_id`,
+                                    [JSON.stringify(syncedTels), telsSn]
+                                );
+                                if (telsUpdRes.rows.length > 0 && telsUpdRes.rows[0].user_id) {
+                                    await pool.query(
+                                        `UPDATE users SET phone = $1 WHERE id = $2`,
+                                        [syncedTels.tel1 || null, telsUpdRes.rows[0].user_id]
+                                    );
+                                }
+                                console.log(`[${logTimestamp}] 📞 [MQTT TELS] EEPROM synchronisée pour "${telsSn}" :`, syncedTels);
+                                telResponseEmitter.emit(telsSn.toUpperCase(), syncedTels);
+                            }
+                            return;
+                        }
+            */
             // Notifier tout appel REST en attente d'une réponse MQTT pour ce dispositif
             const replySn = (data && (data.device_sn || data.device_serial_nbr || data.serial_nbr || data.serial || data.deviceId || data.device)) || topicSerial;
             if (replySn) {
                 const cleanReplySn = String(replySn).trim();
                 const replyKey = cleanReplySn.toUpperCase();
                 const hadPendingRestCommand = deviceResponseEmitter.listenerCount(replyKey) > 0;
+                if (hadPendingRestCommand) {
+                    const rawReplyStatus = String((data && (data.status || data.action || data.command)) || '').toLowerCase();
+                    const replyTarget = (rawReplyStatus.includes('disarm') || rawReplyStatus.includes('unlock'))
+                        ? 'unlocked'
+                        : ((rawReplyStatus.includes('arm') || rawReplyStatus.includes('lock')) ? 'locked' : null);
+                    if (replyTarget) {
+                        markRestCommandHandled(cleanReplySn, replyTarget);
+                    }
+                }
                 deviceResponseEmitter.emit(replyKey, {
                     topic,
                     raw: messageString,
@@ -986,7 +995,7 @@ function initMqtt(optionsOrCallbacks = {}) {
                 pool.query(
                     `UPDATE devices SET is_online = TRUE, last_seen = NOW() WHERE UPPER(device_serial_nbr) = UPPER($1)`,
                     [cleanReplySn]
-                ).catch(() => {});
+                ).catch(() => { });
 
                 // Si /api/device/arm ou /api/device/disarm attendait cette réponse,
                 // la route REST enregistre déjà l'événement unique et envoie la notification FCM -> éviter le doublon

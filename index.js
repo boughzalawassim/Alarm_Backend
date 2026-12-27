@@ -2065,12 +2065,12 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
             [JSON.stringify([statusEvent]), device.id]
         );
 
- /*       await pool.query(
-            `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
-             VALUES ($1, $2, 'STATUS_UNLOCKED', 'Système désarmé', 'Système désarmé par application', $3, 'info')`,
-            [device.id, device.device_serial_nbr, nowIso]
-        );
-*/
+        /*       await pool.query(
+                   `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
+                    VALUES ($1, $2, 'STATUS_UNLOCKED', 'Système désarmé', 'Système désarmé par application', $3, 'info')`,
+                   [device.id, device.device_serial_nbr, nowIso]
+               );
+       */
         const fcmResult = await sendDeviceStatusFcm(
             req.user.userId,
             device.device_serial_nbr,
