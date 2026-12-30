@@ -68,37 +68,234 @@ try {
 }
 
 /**
- * Envoie une notification push FCM temps réel à l'application Android pour synchroniser
- * immédiatement l'état (ARMÉ / DÉSARMÉ) sur AlarmControlActivity.
+ * Normalise le type de plateforme de notification push ('fcm' ou 'apns').
+ */
+function normalizePushPlatform(rawPlatform) {
+    const p = String(rawPlatform || '').trim().toLowerCase();
+    if (p === 'apns' || p === 'ios') return 'apns';
+    return 'fcm';
+}
+
+/**
+ * Extrait le token push et sa plateforme depuis un body JSON (rétrocompatible fcm_token / apns_token / push_token).
+ */
+function extractPushTokenFromBody(body) {
+    const b = (body && typeof body === 'object') ? body : {};
+    if (typeof b.apns_token === 'string' && b.apns_token.trim()) {
+        return {
+            token: b.apns_token.trim(),
+            platform: 'apns',
+            deviceLabel: typeof b.device_label === 'string' ? b.device_label.trim().slice(0, 120) : null
+        };
+    }
+    const rawToken = b.fcm_token ?? b.push_token ?? b.token;
+    if (typeof rawToken === 'string' && rawToken.trim()) {
+        return {
+            token: rawToken.trim(),
+            platform: normalizePushPlatform(b.platform),
+            deviceLabel: typeof b.device_label === 'string' ? b.device_label.trim().slice(0, 120) : null
+        };
+    }
+    return null;
+}
+
+/**
+ * Enregistre ou réassigne un token FCM/APNs pour un utilisateur (multi-téléphones).
+ * Si le même token était lié à un autre compte, il est réassigné au compte actuel.
+ */
+async function upsertUserPushToken(userId, rawToken, rawPlatform = 'fcm', rawDeviceLabel = null) {
+    const cleanToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!userId || !cleanToken) return false;
+
+    const platform = normalizePushPlatform(rawPlatform);
+    const deviceLabel = rawDeviceLabel ? String(rawDeviceLabel).trim().slice(0, 120) : null;
+
+    await pool.query(
+        `INSERT INTO user_push_tokens (user_id, token, platform, device_label, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (token)
+         DO UPDATE SET
+             user_id = EXCLUDED.user_id,
+             platform = EXCLUDED.platform,
+             device_label = COALESCE(EXCLUDED.device_label, user_push_tokens.device_label),
+             updated_at = NOW()`,
+        [userId, cleanToken, platform, deviceLabel]
+    );
+
+    // Rétrocompatibilité avec la colonne legacy users.fcm_token
+    if (platform === 'fcm') {
+        await pool.query('UPDATE users SET fcm_token = $1 WHERE id = $2', [cleanToken, userId]).catch(() => {});
+    }
+
+    return true;
+}
+
+/**
+ * Supprime un token push précis lors de la déconnexion d'un téléphone sans affecter les autres téléphones du compte.
+ */
+async function removeUserPushToken(userId, rawToken) {
+    const cleanToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!userId || !cleanToken) return 0;
+
+    const delRes = await pool.query(
+        `DELETE FROM user_push_tokens WHERE user_id = $1 AND token = $2`,
+        [userId, cleanToken]
+    );
+
+    // Nettoyer la colonne legacy users.fcm_token uniquement si elle correspond à ce token
+    await pool.query(
+        `UPDATE users SET fcm_token = NULL WHERE id = $1 AND fcm_token = $2`,
+        [userId, cleanToken]
+    ).catch(() => {});
+
+    return delRes.rowCount || 0;
+}
+
+/**
+ * Supprime définitivement des tokens invalides / expirés retournés par Firebase.
+ */
+async function cleanupInvalidPushTokens(invalidTokens) {
+    if (!Array.isArray(invalidTokens) || invalidTokens.length === 0) return;
+    try {
+        await pool.query(
+            `DELETE FROM user_push_tokens WHERE token = ANY($1::text[])`,
+            [invalidTokens]
+        );
+        await pool.query(
+            `UPDATE users SET fcm_token = NULL WHERE fcm_token = ANY($1::text[])`,
+            [invalidTokens]
+        );
+        console.log(`🧹 [FCM] ${invalidTokens.length} token(s) invalide(s)/expiré(s) supprimé(s)`);
+    } catch (cleanErr) {
+        console.warn('⚠️ [FCM] Erreur nettoyage tokens invalides :', cleanErr.message);
+    }
+}
+
+/**
+ * Envoie une notification push temps réel à TOUS les téléphones (tokens FCM/APNs)
+ * connectés au compte utilisateur.
  */
 async function sendDeviceStatusFcm(userId, deviceSn, status, title, body) {
-	console.warn(`⚠️ [sendDeviceStatusFcm appelée]`);
     if (!firebaseAdminReady || !firebaseMessaging) {
         console.warn(`⚠️ [FCM] Impossible d'envoyer "${status}" pour ${deviceSn} : Firebase Admin non initialisé (serviceAccountKey.json manquant ?)`);
         return { sent: false, reason: 'firebase_not_ready' };
     }
     try {
-        const userRes = await pool.query('SELECT fcm_token FROM users WHERE id = $1', [userId]);
-        const fcmToken = userRes.rows[0]?.fcm_token;
-        if (!fcmToken || !String(fcmToken).trim()) {
-            console.warn(`⚠️ [FCM] Aucun fcm_token enregistré pour user ${userId}`);
+        // 1. Récupérer tous les tokens push enregistrés pour ce compte utilisateur
+        const tokensRes = await pool.query(
+            `SELECT token, platform FROM user_push_tokens WHERE user_id = $1 ORDER BY updated_at DESC`,
+            [userId]
+        );
+
+        const fcmTokens = [];
+        const apnsTokens = [];
+        const seen = new Set();
+
+        for (const row of tokensRes.rows) {
+            const t = String(row.token || '').trim();
+            if (!t || seen.has(t)) continue;
+            seen.add(t);
+            if (normalizePushPlatform(row.platform) === 'apns') {
+                apnsTokens.push(t);
+            } else {
+                fcmTokens.push(t);
+            }
+        }
+
+        // Repli / compatibilité legacy si la table est vide mais users.fcm_token est renseigné
+        if (fcmTokens.length === 0 && apnsTokens.length === 0) {
+            const userRes = await pool.query('SELECT fcm_token FROM users WHERE id = $1', [userId]);
+            const legacyToken = userRes.rows[0]?.fcm_token ? String(userRes.rows[0].fcm_token).trim() : '';
+            if (legacyToken) {
+                fcmTokens.push(legacyToken);
+                upsertUserPushToken(userId, legacyToken, 'fcm').catch(() => {});
+            }
+        }
+
+        if (fcmTokens.length === 0 && apnsTokens.length === 0) {
+            console.warn(`⚠️ [FCM] Aucun token push enregistré pour user ${userId}`);
             return { sent: false, reason: 'no_fcm_token' };
         }
-        const messageId = await firebaseMessaging.send({
-            token: String(fcmToken).trim(),
-            data: {
+
+        let successCount = 0;
+        let failureCount = 0;
+        const messageIds = [];
+        const invalidTokens = [];
+
+        // 2. Envoi multicast vers tous les tokens FCM (Android et iOS via FCM)
+        if (fcmTokens.length > 0) {
+            const dataPayload = {
                 device_sn: String(deviceSn),
                 user_id: String(userId),
                 status: String(status),
                 title: String(title),
                 body: String(body)
-            },
-            android: {
-                priority: 'high'
-            }
-        });
-        console.log(`✓ [FCM] Push statut "${status}" envoyé pour ${deviceSn} (user ${userId}, id=${messageId})`);
-        return { sent: true, messageId };
+            };
+
+            const isCriticalAlarm = String(status).toLowerCase() === 'alarm_ongoing';
+            const multicastResponse = await firebaseMessaging.sendEachForMulticast({
+                tokens: fcmTokens,
+                data: dataPayload,
+                android: {
+                    priority: 'high'
+                },
+                apns: {
+                    headers: {
+                        'apns-priority': '10'
+                    },
+                    payload: {
+                        aps: {
+                            alert: {
+                                title: String(title),
+                                body: String(body)
+                            },
+                            sound: 'default',
+                            'content-available': 1,
+                            'interruption-level': isCriticalAlarm ? 'critical' : 'active'
+                        }
+                    }
+                }
+            });
+
+            successCount += multicastResponse.successCount;
+            failureCount += multicastResponse.failureCount;
+
+            multicastResponse.responses.forEach((resp, idx) => {
+                if (resp.success) {
+                    if (resp.messageId) messageIds.push(resp.messageId);
+                } else {
+                    const errCode = resp.error?.code || '';
+                    const errMsg = resp.error?.message || errCode || 'erreur inconnue';
+                    console.warn(`⚠️ [FCM] Échec envoi vers token #${idx + 1} (user ${userId}, ${deviceSn}) : ${errMsg}`);
+                    if (
+                        errCode === 'messaging/registration-token-not-registered' ||
+                        errCode === 'messaging/invalid-registration-token'
+                    ) {
+                        invalidTokens.push(fcmTokens[idx]);
+                    }
+                }
+            });
+        }
+
+        // 3. Tokens APNs natifs (stockés en base pour les clients iOS directs)
+        if (apnsTokens.length > 0) {
+            console.warn(`ℹ️ [APNS] ${apnsTokens.length} token(s) APNs natif(s) détecté(s) pour user ${userId} : envoyez un token FCM iOS via Firebase SDK ou configurez le transport APNs direct.`);
+        }
+
+        if (invalidTokens.length > 0) {
+            cleanupInvalidPushTokens(invalidTokens).catch(() => {});
+        }
+
+        console.log(`✓ [FCM] Push statut "${status}" envoyé pour ${deviceSn} (user ${userId}) : ${successCount}/${fcmTokens.length} réussi(s), ${failureCount} échec(s)`);
+        return {
+            sent: successCount > 0,
+            totalTokens: fcmTokens.length + apnsTokens.length,
+            successCount,
+            failureCount,
+            apnsPending: apnsTokens.length,
+            messageIds,
+            messageId: messageIds[0] || null
+        };
     } catch (fcmErr) {
         console.warn(`⚠️ [FCM] Échec envoi push statut "${status}" pour ${deviceSn} :`, fcmErr.message);
         return { sent: false, error: fcmErr.message };
@@ -165,6 +362,31 @@ async function ensureUserColumns() {
         console.log('✓ [DB] Colonnes device_configuration, tel_numbers, is_online, last_seen prêtes dans la table devices');
     } catch (err) {
         console.warn('⚠️ [DB] Vérification colonnes devices :', err.message);
+    }
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS user_push_tokens (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token TEXT NOT NULL UNIQUE,
+                platform VARCHAR(16) NOT NULL DEFAULT 'fcm',
+                device_label VARCHAR(120),
+                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+            );
+        `);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_user_push_tokens_user_id ON user_push_tokens(user_id);`);
+        // Migration automatique des anciens tokens users.fcm_token vers user_push_tokens
+        await pool.query(`
+            INSERT INTO user_push_tokens (user_id, token, platform)
+            SELECT id, TRIM(fcm_token), 'fcm'
+            FROM users
+            WHERE fcm_token IS NOT NULL AND TRIM(fcm_token) <> ''
+            ON CONFLICT (token) DO NOTHING;
+        `);
+        console.log('✓ [DB] Table user_push_tokens prête (multi-téléphones FCM/APNs)');
+    } catch (err) {
+        console.warn('⚠️ [DB] Vérification table user_push_tokens :', err.message);
     }
 }
 
@@ -488,13 +710,14 @@ app.post('/api/login', async (req, res) => {
             }
         }
 
-        // Si un token Firebase Cloud Messaging (fcm_token) est transmis au login, on l'enregistre
-        if (fcm_token && typeof fcm_token === 'string' && fcm_token.trim()) {
+        // Si un token push (fcm_token / apns_token / push_token) est transmis au login, on l'ajoute sans écraser les autres téléphones
+        const loginPushInfo = extractPushTokenFromBody(req.body);
+        if (loginPushInfo) {
             try {
-                await pool.query('UPDATE users SET fcm_token = $1 WHERE id = $2', [fcm_token.trim(), user.id]);
-                console.log(`✓ [FCM] Token Firebase mis à jour pour l'utilisateur ${user.id} (${user.email}) lors du login`);
+                await upsertUserPushToken(user.id, loginPushInfo.token, loginPushInfo.platform, loginPushInfo.deviceLabel);
+                console.log(`✓ [PUSH] Token ${loginPushInfo.platform.toUpperCase()} enregistré pour l'utilisateur ${user.id} (${user.email}) lors du login`);
             } catch (fcmErr) {
-                console.warn(`⚠️ [FCM] Erreur mise à jour token FCM au login pour user ${user.id} :`, fcmErr.message);
+                console.warn(`⚠️ [PUSH] Erreur enregistrement token push au login pour user ${user.id} :`, fcmErr.message);
             }
         }
 
@@ -688,33 +911,65 @@ app.post('/api/delete-account', authMiddleware, async (req, res) => {
 });
 
 // =====================================================
-// SYNCHRONISATION DU TOKEN FIREBASE (FCM)
+// SYNCHRONISATION DES TOKENS PUSH (FCM / APNS - MULTI-TÉLÉPHONES)
 // =====================================================
 
-app.post('/api/update-fcm-token', authMiddleware, async (req, res) => {
+async function handleUpsertPushToken(req, res) {
     try {
-        const { fcm_token } = req.body;
+        const pushInfo = extractPushTokenFromBody(req.body);
 
-        if (!fcm_token || typeof fcm_token !== 'string' || !fcm_token.trim()) {
+        if (!pushInfo) {
             return res.status(400).json({
                 success: false,
-                message: 'Le fcm_token est requis'
+                message: 'Un token push valide (fcm_token, apns_token ou push_token) est requis'
             });
         }
 
         const userId = req.user.userId;
-        await pool.query('UPDATE users SET fcm_token = $1 WHERE id = $2', [fcm_token.trim(), userId]);
-        console.log(`✓ [FCM] Token Firebase synchronisé pour l'utilisateur ${userId}`);
+        await upsertUserPushToken(userId, pushInfo.token, pushInfo.platform, pushInfo.deviceLabel);
+        const countRes = await pool.query('SELECT COUNT(*)::int AS total FROM user_push_tokens WHERE user_id = $1', [userId]);
+        const activeTokens = countRes.rows[0]?.total || 1;
+        console.log(`✓ [PUSH] Token ${pushInfo.platform.toUpperCase()} synchronisé pour l'utilisateur ${userId} (${activeTokens} appareil(s) enregistré(s))`);
 
         return res.json({
             success: true,
-            message: 'Token FCM mis à jour avec succès'
+            message: 'Token push enregistré avec succès',
+            platform: pushInfo.platform,
+            active_tokens_count: activeTokens
         });
     } catch (error) {
-        console.error('Erreur mise à jour token FCM :', error.message);
+        console.error('Erreur mise à jour token push :', error.message);
         return res.status(500).json({
             success: false,
-            message: 'Erreur interne lors de la mise à jour du token FCM'
+            message: 'Erreur interne lors de la mise à jour du token push'
+        });
+    }
+}
+
+app.post('/api/update-fcm-token', authMiddleware, handleUpsertPushToken);
+app.post('/api/register-push-token', authMiddleware, handleUpsertPushToken);
+
+app.post('/api/unregister-push-token', authMiddleware, async (req, res) => {
+    try {
+        const pushInfo = extractPushTokenFromBody(req.body);
+        if (!pushInfo) {
+            return res.status(400).json({
+                success: false,
+                message: 'Un token push valide (fcm_token, apns_token ou push_token) est requis'
+            });
+        }
+        const userId = req.user.userId;
+        const removed = await removeUserPushToken(userId, pushInfo.token);
+        return res.json({
+            success: true,
+            message: removed > 0 ? 'Token push supprimé' : 'Token introuvable',
+            removed
+        });
+    } catch (error) {
+        console.error('Erreur suppression token push :', error.message);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur interne lors de la suppression du token push'
         });
     }
 });
@@ -2876,11 +3131,12 @@ app.post('/api/exchange-auto-login', async (req, res) => {
 
         const user = result.rows[0];
 
-        if (fcm_token && typeof fcm_token === 'string' && fcm_token.trim()) {
+        const autoLoginPushInfo = extractPushTokenFromBody(req.body);
+        if (autoLoginPushInfo) {
             try {
-                await pool.query('UPDATE users SET fcm_token = $1 WHERE id = $2', [fcm_token.trim(), user.id]);
+                await upsertUserPushToken(user.id, autoLoginPushInfo.token, autoLoginPushInfo.platform, autoLoginPushInfo.deviceLabel);
             } catch (fcmErr) {
-                console.warn('⚠️ [FCM] Erreur mise à jour token FCM (auto-login) :', fcmErr.message);
+                console.warn('⚠️ [PUSH] Erreur enregistrement token push (auto-login) :', fcmErr.message);
             }
         }
 
@@ -2962,7 +3218,7 @@ app.post("/set_user_picture", authMiddleware, uploadAvatarMiddleware.single('fil
     }
 });
 
-// Déconnexion sécurisée : révoque le JWT actuel et efface le token FCM de l'utilisateur
+// Déconnexion sécurisée : révoque le JWT actuel et retire UNIQUEMENT le token push du téléphone déconnecté
 app.post('/api/logout', authMiddleware, async (req, res) => {
     try {
         const userId = req.user.userId;
@@ -2971,10 +3227,13 @@ app.post('/api/logout', authMiddleware, async (req, res) => {
             authMiddleware.revokeToken(req.token, req.user.exp);
         }
 
-        try {
-            await pool.query('UPDATE users SET fcm_token = NULL WHERE id = $1', [userId]);
-        } catch (fcmErr) {
-            console.warn(`⚠️ [LOGOUT] Erreur nettoyage fcm_token pour user ${userId} :`, fcmErr.message);
+        const logoutPushInfo = extractPushTokenFromBody(req.body);
+        if (logoutPushInfo) {
+            try {
+                await removeUserPushToken(userId, logoutPushInfo.token);
+            } catch (fcmErr) {
+                console.warn(`⚠️ [LOGOUT] Erreur suppression token push pour user ${userId} :`, fcmErr.message);
+            }
         }
 
         return res.status(200).json({
