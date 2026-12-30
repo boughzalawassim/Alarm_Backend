@@ -72,6 +72,7 @@ try {
  * immédiatement l'état (ARMÉ / DÉSARMÉ) sur AlarmControlActivity.
  */
 async function sendDeviceStatusFcm(userId, deviceSn, status, title, body) {
+	console.warn(`⚠️ [sendDeviceStatusFcm appelée]`);
     if (!firebaseAdminReady || !firebaseMessaging) {
         console.warn(`⚠️ [FCM] Impossible d'envoyer "${status}" pour ${deviceSn} : Firebase Admin non initialisé (serviceAccountKey.json manquant ?)`);
         return { sent: false, reason: 'firebase_not_ready' };
@@ -1947,6 +1948,7 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
             severity: 'info'
         };
 
+/*
         await pool.query(
             `UPDATE devices
              SET device_status = 'locked',
@@ -1955,11 +1957,12 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
             [JSON.stringify([statusEvent]), device.id]
         );
 
-        /*await pool.query(
+        await pool.query(
             `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
              VALUES ($1, $2, 'STATUS_LOCKED', 'Système armé', 'Système armé par application', $3, 'info')`,
             [device.id, device.device_serial_nbr, nowIso]
-        );*/
+        );
+
 
         const fcmResult = await sendDeviceStatusFcm(
             req.user.userId,
@@ -1968,14 +1971,14 @@ app.post('/api/device/arm', authMiddleware, async (req, res) => {
             'ARMED DEVICE',
             `Dispositif ${device.device_name || device.device_serial_nbr} armé`
         );
+*/
 
         return res.status(200).json({
             success: true,
             message: 'Armement OK : dispositif armé avec succès',
             device_sn: device.device_serial_nbr,
             command: 'ARM',
-            device_response: mqttReply.data || mqttReply.raw,
-            fcm: fcmResult
+            device_response: mqttReply.data || mqttReply.raw
         });
     } catch (error) {
         console.error('Erreur /api/device/arm :', error);
@@ -2057,6 +2060,7 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
             severity: 'info'
         };
 
+/*
         await pool.query(
             `UPDATE devices
              SET device_status = 'unlocked',
@@ -2065,12 +2069,13 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
             [JSON.stringify([statusEvent]), device.id]
         );
 
-        /*       await pool.query(
+       await pool.query(
                    `INSERT INTO events (device_id, device_sn, event_type, title, description, timestamp, severity)
                     VALUES ($1, $2, 'STATUS_UNLOCKED', 'Système désarmé', 'Système désarmé par application', $3, 'info')`,
                    [device.id, device.device_serial_nbr, nowIso]
                );
-       */
+
+
         const fcmResult = await sendDeviceStatusFcm(
             req.user.userId,
             device.device_serial_nbr,
@@ -2078,14 +2083,14 @@ app.post('/api/device/disarm', authMiddleware, async (req, res) => {
             'DESARMED DEVICE',
             `Dispositif ${device.device_name || device.device_serial_nbr} désarmé`
         );
+*/
 
         return res.status(200).json({
             success: true,
             message: 'Désarmement OK : dispositif désarmé avec succès',
             device_sn: device.device_serial_nbr,
             command: 'DISARM',
-            device_response: mqttReply.data || mqttReply.raw,
-            fcm: fcmResult
+            device_response: mqttReply.data || mqttReply.raw
         });
     } catch (error) {
         console.error('Erreur /api/device/disarm :', error);

@@ -48,6 +48,36 @@ function extractSerialFromDeviceTopic(topic) {
 let mqttClient = null;
 let statusFcmNotifier = null;
 
+// Déduplication locale des événements explicitement identifiés par le STM32.
+const recentDeviceEvents = new Map();
+function isRepeatedDeviceEvent(serial, data, packet) {
+    if (packet && packet.retain) return true;
+    const id = data.event_id || data.msg_id || data.message_id;
+    if (!id) return false;
+    const now = Date.now();
+    for (const [key, time] of recentDeviceEvents) {
+        if (now - time > 300000) recentDeviceEvents.delete(key);
+    }
+    const key = `${serial.toUpperCase()}:${id}`;
+    if (recentDeviceEvents.has(key)) return true;
+    recentDeviceEvents.set(key, now);
+    if (recentDeviceEvents.size > 5000) recentDeviceEvents.delete(recentDeviceEvents.keys().next().value);
+    return false;
+}
+
+async function notifyDeviceOwner(userId, serial, status, title, body) {
+    if (!userId || typeof statusFcmNotifier !== 'function') {
+        console.warn(`⚠️ [MQTT FCM] Notification impossible pour ${serial}: propriétaire ou callback absent`);
+        return;
+    }
+    try {
+        await statusFcmNotifier(userId, serial, status, title, body);
+    } catch (error) {
+        console.warn(`⚠️ [MQTT FCM] Erreur pour ${serial}: ${error.message}`);
+    }
+}
+
+
 /**
  * Initialise les tables nécessaires dans la base de données PostgreSQL
  * Crée la table 'events' reliée à la table 'devices' si elle n'existe pas déjà.
@@ -113,16 +143,16 @@ async function handleAlarmEvent(data) {
 
         // 1. Récupération du dispositif (device) correspondant au device_sn
         const deviceRes = await client.query(
-            `SELECT id, user_id, device_status, device_name FROM devices WHERE device_serial_nbr = $1`,
+            `SELECT id, user_id, device_status, device_name FROM devices WHERE UPPER(device_serial_nbr) = UPPER($1) FOR UPDATE`,
             [cleanSn]
         );
 
-        let deviceId = null;
-        if (deviceRes.rows.length > 0) {
-            deviceId = deviceRes.rows[0].id;
-        } else {
-            console.warn(`⚠️ [MQTT] Attention: Aucun dispositif trouvé avec le serial_nbr "${cleanSn}". L'événement sera enregistré avec device_id = NULL.`);
+        if (!deviceRes.rows.length) {
+            await client.query('ROLLBACK');
+            console.warn(`⚠️ [MQTT] Dispositif inconnu : ${cleanSn}`);
+            return;
         }
+        const deviceId = deviceRes.rows[0].id;
 
         // 2. Insertion dans la table relationnelle "events"
         const isAlarmCritical = cleanSeverity === 'critical' || cleanEventType.toUpperCase().includes('INTRUSION') || cleanEventType.toUpperCase().includes('ALARM');
@@ -168,18 +198,14 @@ async function handleAlarmEvent(data) {
 
             console.log(`🚨 [MQTT ALARM] Événement ID ${insertedEvent.rows[0].id} injecté pour le dispositif ${cleanSn} (Statut: ${newStatus})`);
 
-            if (isAlarmCritical && statusFcmNotifier && deviceRes.rows[0].user_id) {
-                statusFcmNotifier(
-                    deviceRes.rows[0].user_id,
-                    cleanSn,
-                    'alarm_ongoing',
-                    'ALARME EN COURS',
-                    cleanDesc || 'Alarme activée sur le dispositif'
-                ).catch((fcmErr) => {
-                    console.warn('⚠️ [MQTT FCM] Erreur envoi notification alarme :', fcmErr.message);
-                });
-            }
+        }
 
+        await client.query('COMMIT');
+        await notifyDeviceOwner(
+            deviceRes.rows[0].user_id, cleanSn,
+            isAlarmCritical ? 'alarm_ongoing' : cleanEventType,
+            effectiveTitle, cleanDesc || effectiveTitle
+        );
             if (isAlarmCritical && mqttClient && mqttClient.connected) {
                 const alarmBroadcast = JSON.stringify({
                     device_sn: cleanSn,
@@ -197,11 +223,7 @@ async function handleAlarmEvent(data) {
                 mqttClient.publish(TOPIC_STATUS, alarmBroadcast, { qos: 1 });
                 mqttClient.publish(getDeviceAlarmTopic(cleanSn), alarmBroadcast, { qos: 1 });
             }
-        } else {
-            console.log(`ℹ️ [MQTT ALARM] Événement ID ${insertedEvent.rows[0].id} injecté sans lien device direct (${cleanSn})`);
-        }
 
-        await client.query('COMMIT');
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('❌ [MQTT DB Error] Échec de l\'insertion de l\'événement :', error.message);
@@ -641,7 +663,7 @@ async function handleDeviceStatusChange(data, topic, packet) {
 
         // Récupération du dispositif
         const devRes = await client.query(
-            `SELECT id, user_id, device_name, device_status FROM devices WHERE UPPER(device_serial_nbr) = UPPER($1)`,
+            `SELECT id, user_id, device_name, device_status FROM devices WHERE UPPER(device_serial_nbr) = UPPER($1) FOR UPDATE`,
             [cleanSn]
         );
 
@@ -653,18 +675,15 @@ async function handleDeviceStatusChange(data, topic, packet) {
 
         const device = devRes.rows[0];
 
-        // Éviter le retraitement si le dispositif est déjà dans le statut demandé (évite les doublons)
-        // Exception : pour "alarm_ongoing", relancer tout de même la notification FCM sirène sur le smartphone
+        // Un état inchangé ne crée pas une nouvelle ligne d'historique.
+        // Un événement explicitement identifié reste notifié une seule fois.
         if (device.device_status === targetStatus) {
-            console.log(`[${logNow}] ℹ️ [MQTT] Doublon ignoré : "${cleanSn}" est déjà à l'état "${targetStatus}" (MsgID: ${clientMsgId}, topic: "${topic}")`);
             await client.query('ROLLBACK');
-            if (targetStatus === 'alarm_ongoing' && statusFcmNotifier && device.user_id) {
-                const retryDesc = (typeof data.description === 'string' && data.description.trim())
-                    ? data.description.trim()
-                    : 'Alarme activée sur le dispositif';
-                statusFcmNotifier(device.user_id, cleanSn, 'alarm_ongoing', 'ALARME EN COURS', retryDesc).catch((fcmErr) => {
-                    console.warn('⚠️ [MQTT FCM] Erreur renvoi notification alarme :', fcmErr.message);
-                });
+            if (data.event_id || data.msg_id || data.message_id) {
+                await notifyDeviceOwner(device.user_id, cleanSn, targetStatus,
+                    targetStatus === 'locked' ? 'Système armé' :
+                    targetStatus === 'unlocked' ? 'Système désarmé' : 'Alarme activée',
+                    data.description || 'Événement confirmé par le dispositif');
             }
             return true;
         }
@@ -751,21 +770,8 @@ async function handleDeviceStatusChange(data, topic, packet) {
         await client.query('COMMIT');
         console.log(`[${nowIso}] ✅ [MQTT UPDATE] Dispositif "${cleanSn}" mis à jour : "${targetStatus}" | MsgID: "${clientMsgId}" | MsgTimestamp: "${msgTimestamp}" | Canal: "${topic}"`);
 
-        // Notification Firebase FCM vers l'application Android lors d'un armement/désarmement par keypad, mobile ou alarme
-        if (modeLabel !== 'par application' || targetStatus === 'alarm_ongoing') {
-            if (!statusFcmNotifier) {
-                console.warn(`⚠️ [MQTT FCM] statusFcmNotifier non configuré pour "${targetStatus}" (${cleanSn})`);
-            } else if (!device.user_id) {
-                console.warn(`⚠️ [MQTT FCM] user_id manquant en base pour "${cleanSn}" : notification "${targetStatus}" non envoyée`);
-            } else {
-                const fcmTitle = targetStatus === 'alarm_ongoing'
-                    ? 'ALARME EN COURS'
-                    : (isArm ? 'ARMED DEVICE' : 'DESARMED DEVICE');
-                statusFcmNotifier(device.user_id, cleanSn, targetStatus, fcmTitle, eventDesc).catch((fcmErr) => {
-                    console.warn('⚠️ [MQTT FCM] Erreur envoi notification Firebase :', fcmErr.message);
-                });
-            }
-        }
+        await notifyDeviceOwner(device.user_id, cleanSn, targetStatus,
+            eventTitle, eventDesc);
 
         // Diffusion immédiate vers l'application mobile Android (canal dédié dispositif et device_status)
         const broadcastPayload = JSON.stringify({
@@ -901,6 +907,13 @@ function initMqtt(optionsOrCallbacks = {}) {
                 return;
             }
 
+            const incomingSn = data.device_sn || data.device_serial_nbr ||
+                data.serial_nbr || data.serial || data.deviceId || data.device || topicSerial;
+            if (incomingSn && !topic.endsWith('/connectivity') && typeof data.online !== 'boolean' && isRepeatedDeviceEvent(String(incomingSn), data, packet)) {
+                console.log(`ℹ️ [MQTT] Événement répété ou retained ignoré : ${incomingSn}`);
+                return;
+            }
+
             console.log(`[${logTimestamp}] 📥 [MQTT IN] Topic: "${topic}" | QoS: ${qos} | Dup: ${dup} | PktID: ${pktId} | Raw: ${messageString}`);
 
             // 0. Gestion dédiée des messages de connectivité / LWT ("avempace/devices/<SERIAL>/connectivity")
@@ -978,28 +991,27 @@ function initMqtt(optionsOrCallbacks = {}) {
                 const cleanReplySn = String(replySn).trim();
                 const replyKey = cleanReplySn.toUpperCase();
                 const hadPendingRestCommand = deviceResponseEmitter.listenerCount(replyKey) > 0;
-                deviceResponseEmitter.emit(replyKey, {
-                    topic,
-                    raw: messageString,
-                    data
-                });
+                if (!data.event_type || ['STATUS_LOCKED', 'STATUS_UNLOCKED', 'ARM', 'DISARM'].includes(String(data.event_type).toUpperCase())) {
+                    deviceResponseEmitter.emit(replyKey, { topic, raw: messageString, data });
+                }
                 pool.query(
                     `UPDATE devices SET is_online = TRUE, last_seen = NOW() WHERE UPPER(device_serial_nbr) = UPPER($1)`,
                     [cleanReplySn]
                 ).catch(() => { });
-
-                // Si /api/device/arm ou /api/device/disarm attendait cette réponse,
-                // la route REST enregistre déjà l'événement unique et envoie la notification FCM -> éviter le doublon
-                if (hadPendingRestCommand && !(topic === TOPIC_ALARM || (topicSerial && topic.endsWith('/alarm')))) {
-                    return;
-                }
             }
 
-            // 1. Tenter d'abord de traiter le message comme un changement de statut (ARM / DISARM)
-            const handled = await handleDeviceStatusChange(data, topic, packet);
+            // Les vrais événements gardent leur type et leur titre, quel que soit le topic.
+            // Les événements d'état restent traités par le gestionnaire ARM/DISARM.
+            const type = String(data.event_type || '').toUpperCase();
+            const statusTypes = ['STATUS_LOCKED', 'STATUS_UNLOCKED', 'ARM', 'DISARM'];
+            const isAlarmTopic = topic === TOPIC_ALARM || (topicSerial && topic.endsWith('/alarm'));
+            if (type && !statusTypes.includes(type)) {
+                await handleAlarmEvent(data);
+                return;
+            }
 
-            // 2. Si non traité comme statut et qu'il s'agit d'un canal d'alarme, traiter comme événement d'alarme
-            if (!handled && (topic === TOPIC_ALARM || (topicSerial && topic.endsWith('/alarm')))) {
+            const handled = await handleDeviceStatusChange(data, topic, packet);
+            if (!handled && isAlarmTopic && type) {
                 await handleAlarmEvent(data);
             }
         } catch (err) {
