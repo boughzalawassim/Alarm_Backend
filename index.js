@@ -1,5 +1,8 @@
 require('dotenv').config();
 
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
+
 const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcrypt');
@@ -591,8 +594,12 @@ app.post('/api/sync-firebase-password', async (req, res) => {
                 }
                 verifiedUid = decoded.uid;
             } catch (fbErr) {
-                console.error('Erreur vérification Firebase ID Token (/api/sync-firebase-password) :', fbErr.message);
-                return res.status(401).json({ success: false, message: 'Jeton Firebase invalide' });
+                console.error('Erreur vérification Firebase ID Token (/api/sync-firebase-password) :', fbErr.code || '', fbErr.message);
+                return res.status(401).json({
+                    success: false,
+                    message: 'Jeton Firebase invalide',
+                    detail: fbErr.message
+                });
             }
         }
 
